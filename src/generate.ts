@@ -45,6 +45,18 @@ import {
 import { NOTES_HEADER_RE, summaryTokens } from "./constants";
 import type { JobKind } from "./policy";
 import type { PreparedSource } from "./prepare";
+import {
+  DEFAULT_MANIFEST_MAX_CHARS,
+  boundVerbatimManifest,
+  extractVerbatimManifest,
+  mergeVerbatimManifests,
+  sealVerbatimManifest,
+  stripFormattedManifest,
+  verifyVerbatimManifest,
+  type RawMessage,
+  type SealedVerbatimManifest,
+  type VerbatimManifest,
+} from "./verbatim-manifest";
 
 /** Default output reserve when the settings omit one (builtin default). */
 export const DEFAULT_RESERVE_TOKENS = 16_384;
@@ -137,11 +149,15 @@ export interface EarlyCompactionDetails {
   schema: typeof SUMMARY_SCHEMA;
   taskIntent?: string;
   origin: typeof DETAILS_ORIGIN;
+  verbatimManifest?: VerbatimManifest;
+  verbatimManifestSealed?: SealedVerbatimManifest;
   earlyCompaction: {
     v: 1;
     kind: JobKind;
     notesBlocks: number;
     jobId: string;
+    manifest?: boolean;
+    manifestTruncated?: boolean;
   };
 }
 
@@ -159,6 +175,12 @@ export interface GenerateCompleteOptions {
   headers?: ProviderHeaders;
   maxTokens?: number;
   signal?: AbortSignal;
+  /**
+   * Session id of the running session. Some providers (opencode-go) reject a
+   * request without it (400 MissingSessionID); senpi turns it into the
+   * provider's session header and credential-affinity key.
+   */
+  sessionId?: string;
 }
 
 /** The model registry surface this module needs. */
@@ -185,7 +207,9 @@ export interface GenerateContext {
   getCompactionSettings(): GenerateCompactionSettings | undefined;
   getCompactionModel?(): Model<Api> | undefined;
   modelRegistry: GenerateModelRegistry;
-  sessionManager?: { getBranch(): readonly unknown[] } | undefined;
+  sessionManager?:
+    | { getBranch(): readonly unknown[]; getSessionId?(): string | undefined }
+    | undefined;
 }
 
 export interface GenerateInput {
@@ -193,6 +217,10 @@ export interface GenerateInput {
   kind: JobKind;
   source: PreparedSource;
   jobId: string;
+  /** Opt-in A+M VerbatimManifest sidecar; omitted/false preserves plain notes fallback. */
+  manifest?: boolean;
+  /** Maximum characters for the formatted VerbatimManifest block. */
+  manifestMaxChars?: number;
   /** Notes blocks already in the previous summary; defaults to a header count. */
   notesBlocks?: number;
   /** Inherited task intent; defaults to the branch derivation. */
@@ -208,7 +236,28 @@ export type GenerateSkipReason =
   | "local-session-model"
   | "source-too-large";
 
-export type GenerateFailureReason = "auth" | "truncated" | "empty" | "error";
+export type GenerateFailureReason =
+  | "auth"
+  | "truncated"
+  | "empty"
+  | "error"
+  | "rate-limited"
+  | "unavailable"
+  | "rejected";
+
+/**
+ * Coarse class of a provider error message, so the metrics line says more than
+ * "failed". Only the class is kept, never the message text.
+ */
+export function classifyProviderError(message: string | undefined): GenerateFailureReason {
+  if (!message) return "error";
+  if (/\b429\b|rate.?limit|usage limit|quota/i.test(message)) return "rate-limited";
+  if (/\b5\d\d\b|overloaded|connection error|timed out|econn|fetch failed/i.test(message)) {
+    return "unavailable";
+  }
+  if (/\b4\d\d\b/.test(message)) return "rejected";
+  return "error";
+}
 
 export type GenerateOutcome =
   | { status: "ok"; result: CompactionResult<EarlyCompactionDetails> }
@@ -405,7 +454,24 @@ export async function generateCompaction(
   }
 
   // ---- prompt, input and size fit ---------------------------------------
+  const manifestEnabled = input.manifest === true;
   const previousSummary = source.previousSummary;
+  const promptPreviousSummary =
+    manifestEnabled && previousSummary !== undefined
+      ? stripFormattedManifest(previousSummary)
+      : previousSummary;
+  const rawSpanManifest = manifestEnabled
+    ? extractVerbatimManifest(source.spanMessages as readonly RawMessage[])
+    : undefined;
+  const priorManifest =
+    manifestEnabled && previousSummary !== undefined
+      ? source.previousManifest ??
+        extractVerbatimManifest([{ summary: previousSummary }] as readonly RawMessage[])
+      : source.previousManifest;
+  const mergedManifest = manifestEnabled
+    ? mergeVerbatimManifests(priorManifest, rawSpanManifest)
+    : undefined;
+
   const branchEntries =
     input.inheritedTaskIntent !== undefined
       ? undefined
@@ -414,7 +480,7 @@ export async function generateCompaction(
     input.inheritedTaskIntent ??
     (branchEntries ? resolveInheritedTaskIntent(branchEntries) : undefined);
 
-  const prompt = promptFor(kind, model, previousSummary, inheritedTaskIntent);
+  const prompt = promptFor(kind, model, promptPreviousSummary, inheritedTaskIntent);
   const conversation = serializeConversation(convertToLlm(source.spanMessages));
 
   const reserveTokens =
@@ -467,18 +533,29 @@ export async function generateCompaction(
   const timerWithUnref = timer as unknown as { unref?: () => void };
   timerWithUnref.unref?.();
 
+  let sessionId: string | undefined;
+  try {
+    sessionId = ctx.sessionManager?.getSessionId?.();
+  } catch {
+    sessionId = undefined;
+  }
+
   let response: AssistantMessage;
   try {
     response = await ctx.modelRegistry.complete(model, requestContext(prompt, conversation), {
       ...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
       ...(auth.headers !== undefined ? { headers: auth.headers } : {}),
+      ...(sessionId ? { sessionId } : {}),
       maxTokens,
       signal: controller.signal,
     });
-  } catch {
+  } catch (error) {
     return controller.signal.aborted
       ? { status: "aborted" }
-      : { status: "failed", reason: "error" };
+      : {
+          status: "failed",
+          reason: classifyProviderError(error instanceof Error ? error.message : undefined),
+        };
   } finally {
     clearTimeout(timer);
     callerSignal?.removeEventListener("abort", forwardAbort);
@@ -488,7 +565,7 @@ export async function generateCompaction(
     return { status: "aborted" };
   }
   if (response.stopReason === "error") {
-    return { status: "failed", reason: "error" };
+    return { status: "failed", reason: classifyProviderError(response.errorMessage) };
   }
 
   const rawText = responseText(response);
@@ -509,15 +586,51 @@ export async function generateCompaction(
   if (body === "") return { status: "failed", reason: "empty" };
 
   const at = input.now?.() ?? new Date();
-  const priorNotesBlocks = input.notesBlocks ?? countNotesBlocks(previousSummary);
+  const priorNotesBlocks = input.notesBlocks ?? countNotesBlocks(promptPreviousSummary);
   const notesBlocks = kind === "notes" ? priorNotesBlocks + 1 : 0;
 
-  const summary =
+  const baseSummary =
     kind === "notes"
-      ? `${previousSummary ?? ""}\n\n---\n` +
+      ? `${promptPreviousSummary ?? ""}\n\n---\n` +
         `${notesHeader(source.firstSpanEntryId, source.lastSpanEntryId, at)}\n` +
         body
       : body;
+
+  let summary = baseSummary;
+  let finalManifest: VerbatimManifest | undefined;
+  let sealedManifest: SealedVerbatimManifest | undefined;
+  let manifestTruncated = false;
+
+  if (manifestEnabled && mergedManifest) {
+    const configuredMaxChars =
+      typeof input.manifestMaxChars === "number" &&
+      Number.isFinite(input.manifestMaxChars) &&
+      input.manifestMaxChars >= 0
+        ? Math.floor(input.manifestMaxChars)
+        : DEFAULT_MANIFEST_MAX_CHARS;
+    const baseTokens = summaryTokens(baseSummary);
+    const windowSummaryCapTokens = Math.max(baseTokens, Math.floor(0.25 * contextWindow));
+    const remainingBudgetChars = Math.max(0, windowSummaryCapTokens - baseTokens) * 4;
+    const maxChars = Math.min(configuredMaxChars, remainingBudgetChars);
+    const bounded = boundVerbatimManifest(mergedManifest, maxChars);
+    manifestTruncated = bounded.truncated;
+    finalManifest = bounded.manifest;
+    sealedManifest = sealVerbatimManifest(finalManifest, {
+      sessionId: sessionId ?? jobId,
+      spanIndex: source.compactionSpanIndex ?? 0,
+      notesText: baseSummary,
+      truncationBoundary: bounded.omittedCount,
+      generatorArm: "A+M",
+      createdAt: at.toISOString(),
+    });
+    const verified = verifyVerbatimManifest(sealedManifest);
+    if (!verified.ok) {
+      return { status: "failed", reason: "error" };
+    }
+    if (bounded.text) {
+      summary = `${baseSummary}\n\n${bounded.text}`;
+    }
+  }
 
   let spanTokens = 0;
   for (const message of source.spanMessages) spanTokens += estimateTokens(message);
@@ -534,11 +647,15 @@ export async function generateCompaction(
     schema: SUMMARY_SCHEMA,
     ...(taskIntent ? { taskIntent } : {}),
     origin: DETAILS_ORIGIN,
+    ...(finalManifest ? { verbatimManifest: finalManifest } : {}),
+    ...(sealedManifest ? { verbatimManifestSealed: sealedManifest } : {}),
     earlyCompaction: {
       v: 1,
       kind,
       notesBlocks,
       jobId,
+      ...(manifestEnabled ? { manifest: true } : {}),
+      ...(manifestEnabled && manifestTruncated ? { manifestTruncated: true } : {}),
     },
   };
 

@@ -1484,3 +1484,22 @@ describe("compaction bookkeeping", () => {
 test("the real ExtensionContext fits the handlers' JobContext", () => {
   expect(typeof acceptsRealExtensionContext).toBe("function");
 });
+
+test("notes+manifest mode passes manifest=true while plain notes omits it", async () => {
+  const am = await makeHarness({
+    config: { mode: "notes+manifest", manifest: true, manifestMaxChars: 4_000, policy: DEFAULTS, allowRpcInteractive: false },
+  });
+  await am.pi.emit("turn_end", { type: "turn_end" }, am.ctx);
+  await flush();
+  expect(am.generateCalls).toHaveLength(1);
+  expect(am.generateCalls[0]!.manifest).toBe(true);
+  expect(am.generateCalls[0]!.manifestMaxChars).toBe(4_000);
+
+  const plain = await makeHarness({
+    config: makeConfig("notes", {}),
+  });
+  await plain.pi.emit("turn_end", { type: "turn_end" }, plain.ctx);
+  await flush();
+  expect(plain.generateCalls).toHaveLength(1);
+  expect("manifest" in plain.generateCalls[0]!).toBe(false);
+});

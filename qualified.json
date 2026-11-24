@@ -20,6 +20,46 @@
         "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
         "speculative.js": "99ac70e0088f2b66538b76c4b2acef5c13e5290e3e1645fea71b8a70c41799b4"
       }
+    },
+    "2026.10.21-3": {
+      "identity": "2026.10.21-3",
+      "fingerprints": {
+        "prompts.js": "5bf074aea446baa51204f29ec00758a93a9cbfc89caa62ffe0a4078dcca0e6b3",
+        "task-intent.js": "3d78e7e232c172a57af0e919cf0b0b34c98282f235c2d400e4c0bba7f47d545d",
+        "policy.js": "b4963e20804082e1f8440644fa59a371bbe1d4786ec796fd8d2214cbfa2cce6d",
+        "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
+        "speculative.js": "55332e85de550ea1b3f0c25df4898897fbe646c468fe7bf82ddacb16742becc7"
+      }
+    },
+    "2026.10.25-2": {
+      "identity": "2026.10.25-2",
+      "fingerprints": {
+        "prompts.js": "c73e97ece6b269087daf52f2489c8bf5cbd456a3ccc70c0274c1a586323fa707",
+        "task-intent.js": "3d78e7e232c172a57af0e919cf0b0b34c98282f235c2d400e4c0bba7f47d545d",
+        "policy.js": "b4963e20804082e1f8440644fa59a371bbe1d4786ec796fd8d2214cbfa2cce6d",
+        "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
+        "speculative.js": "55332e85de550ea1b3f0c25df4898897fbe646c468fe7bf82ddacb16742becc7"
+      }
+    },
+    "2026.11.2-3": {
+      "identity": "2026.11.2-3",
+      "fingerprints": {
+        "prompts.js": "c73e97ece6b269087daf52f2489c8bf5cbd456a3ccc70c0274c1a586323fa707",
+        "task-intent.js": "3d78e7e232c172a57af0e919cf0b0b34c98282f235c2d400e4c0bba7f47d545d",
+        "policy.js": "b4963e20804082e1f8440644fa59a371bbe1d4786ec796fd8d2214cbfa2cce6d",
+        "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
+        "speculative.js": "447a2e78ad17d63964dfba3d7a1882581ff16038b7f18337a3a29e803b1c463e"
+      }
+    },
+    "2026.11.19-5": {
+      "identity": "2026.11.19-5",
+      "fingerprints": {
+        "prompts.js": "c73e97ece6b269087daf52f2489c8bf5cbd456a3ccc70c0274c1a586323fa707",
+        "task-intent.js": "3d78e7e232c172a57af0e919cf0b0b34c98282f235c2d400e4c0bba7f47d545d",
+        "policy.js": "b4963e20804082e1f8440644fa59a371bbe1d4786ec796fd8d2214cbfa2cce6d",
+        "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
+        "speculative.js": "1307e70f01d7b1e7bfd1354867b58e3cffa0b41c5a0cb31e0206688b5fa39927"
+      }
     }
   }
 }

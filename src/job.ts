@@ -76,6 +76,8 @@ export type JobPhase = "EMPTY" | "GENERATING" | "READY" | "APPLYING";
 /** The parts of the per-session configuration the job machine reads. */
 export interface JobConfig {
   mode: CompactionMode;
+  manifest?: boolean;
+  manifestMaxChars?: number;
   policy: PolicyConfig;
 }
 
@@ -916,6 +918,8 @@ export class JobController {
   }
 
   async #runGeneration(job: JobRecord, token: number): Promise<void> {
+    const manifestEnabled =
+      this.#config.mode === "notes+manifest" || this.#config.manifest === true;
     let outcome: GenerateOutcome;
     try {
       outcome = await this.#generate({
@@ -923,6 +927,10 @@ export class JobController {
         kind: job.kind,
         source: job.source,
         jobId: job.id,
+        ...(manifestEnabled ? { manifest: true } : {}),
+        ...(manifestEnabled && this.#config.manifestMaxChars !== undefined
+          ? { manifestMaxChars: this.#config.manifestMaxChars }
+          : {}),
         signal: job.controller.signal,
       });
     } catch {
@@ -994,10 +1002,17 @@ export class JobController {
         : outcome.reason === "truncated"
           ? "truncated"
           : "failed";
+    // The metrics line keeps the provider-error class; the footer stays coarse.
+    const metricsReason =
+      outcome.reason === "rate-limited" ||
+      outcome.reason === "unavailable" ||
+      outcome.reason === "rejected"
+        ? outcome.reason
+        : reason;
     this.#emit("job_end", {
       jobId: job.id,
       outcome: "failed",
-      reason,
+      reason: metricsReason,
       ms,
       inputTokens: 0,
       outputTokens: 0,

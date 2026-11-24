@@ -64,6 +64,7 @@ export const JOB_END_REASONS = [
   "timeout",
   "rate-limited",
   "unavailable",
+  "rejected",
   "builtin-compact",
   "fingerprint-mismatch",
   "stale",

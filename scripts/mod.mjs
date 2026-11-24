@@ -20,7 +20,7 @@
  *   qualify  run `bun run qa:isolated`, then record VERSION,
  *            engineBuildIdentity().text and the five builtin file fingerprints
  *            in REPO qualified.json; --dry-run only prints the plan.
- *   mode     atomically set config.json mode to notes or rewrite.
+ *   mode     atomically set config.json mode to notes, notes+manifest or rewrite.
  *   report   read-only, numbers-only join of metrics.jsonl and the builtin
  *            compaction log.
  *
@@ -813,8 +813,8 @@ function on(parsed) {
 function setMode(parsed) {
   const { root, options, positional } = context(parsed);
   const value = positional[1];
-  if (value !== "notes" && value !== "rewrite") {
-    throw usageError("mode needs exactly one value: notes or rewrite");
+  if (value !== "notes" && value !== "notes+manifest" && value !== "rewrite") {
+    throw usageError("mode needs exactly one value: notes, notes+manifest or rewrite");
   }
   const guard = settingsGuard(root);
   const configFile = safe(root, join(root, STATE_DIR, "config.json"));
@@ -839,7 +839,11 @@ function setMode(parsed) {
     throw new CliError(`${rel(root, configFile)} is not a JSON object`);
   }
 
-  const next = { ...config, mode: value };
+  const next = {
+    ...config,
+    mode: value,
+    ...(value === "notes+manifest" ? { manifest: true } : { manifest: false }),
+  };
   if (options.dryRun) {
     console.log(`mode: dry-run would set mode=${value} in ${rel(root, configFile)}`);
     return;

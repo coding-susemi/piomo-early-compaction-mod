@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { NOTES_HEADER_RE, NOTES_SECTION_TITLES } from "../src/constants";
 import { computeEffectiveThreshold } from "../src/policy";
+import { MANIFEST_HEADING, verifyVerbatimManifest } from "../src/verbatim-manifest";
 import { installIsolationClock, type IsolationClock } from "./isolation-clock";
 import { startSession, type ScriptedChat, type SessionKit } from "./session-kit";
 
@@ -71,7 +72,13 @@ export interface WorkerConfig {
   cmExtensionPath?: string;
   armDir: string;
   qualified: unknown;
-  config: { mode: "notes" | "rewrite"; policy: Record<string, unknown>; allowRpcInteractive?: boolean };
+  config: {
+    mode: "notes" | "notes+manifest" | "rewrite";
+    manifest?: boolean;
+    manifestMaxChars?: number;
+    policy: Record<string, unknown>;
+    allowRpcInteractive?: boolean;
+  };
   env?: Record<string, string>;
   brokenBundle?: boolean;
 }
@@ -114,7 +121,9 @@ interface OpenOptions {
   sessionDir?: string;
   sessionFile?: string;
   policy?: Record<string, unknown>;
-  modeValue?: "notes" | "rewrite";
+  modeValue?: "notes" | "notes+manifest" | "rewrite";
+  manifest?: boolean;
+  manifestMaxChars?: number;
   allowRpcInteractive?: boolean;
 }
 
@@ -231,6 +240,16 @@ class Worker {
           `${JSON.stringify({
             schema: 1,
             mode: modeValue,
+            ...(options.manifest !== undefined
+              ? { manifest: options.manifest }
+              : this.cfg.config.manifest !== undefined
+                ? { manifest: this.cfg.config.manifest }
+                : {}),
+            ...(options.manifestMaxChars !== undefined
+              ? { manifestMaxChars: options.manifestMaxChars }
+              : this.cfg.config.manifestMaxChars !== undefined
+                ? { manifestMaxChars: this.cfg.config.manifestMaxChars }
+                : {}),
             policy,
             allowRpcInteractive: options.allowRpcInteractive ?? this.cfg.config.allowRpcInteractive ?? false,
           })}\n`,
@@ -1673,6 +1692,66 @@ async function armSlots(worker: Worker): Promise<void> {
   });
 }
 
+async function armAM(worker: Worker): Promise<void> {
+  await worker.scenario("S21", async () => {
+    const digest = "0123456789abcdef".repeat(4);
+    const longPath = String.raw`\\?\D:\very  long` + "\\" + "x".repeat(255) + ".json";
+    const koreanConstraint = "뷁 문구와 힣 경로는 절대 삭제하지 마세요.";
+    const canary = "sk-test-canary-first-write-999";
+    let kit: SessionKit | undefined;
+    try {
+      kit = await worker.open({
+        modeValue: "notes+manifest",
+        manifest: true,
+        chat: [
+          { text: "seed answer", usage: usage(1_000) },
+          { text: big(7000), usage: usage(50_000) },
+        ],
+      });
+      await kit.prompt(
+        `Seed literals: ${koreanConstraint}\n경로: ${longPath}\n해시: ${digest}\n비밀: ${canary}`,
+      );
+      worker.seedCompaction(
+        kit,
+        "BASE SUMMARY\n## 6. Remaining Tasks\n- Keep prior C:\\prior\\legacy.ts verbatim.",
+        TASK_INTENT_MARKER,
+      );
+      await kit.prompt(
+        `Boundary prompt with raw literals: ${koreanConstraint} ${longPath} ${digest} ${canary}. ${big(12000)}`,
+      );
+      await worker.makeReady(kit, "S21", true);
+      const applied = await worker.waitForMetric(
+        kit,
+        (event) => event.event === "apply" && event.result === "ok" && event.route === "boundary",
+      );
+      if (!applied) throw new Error("S21: no boundary apply in notes+manifest mode");
+      const entry = kit.compactionEvents.find((event) => event.accepted && event.fromExtension);
+      if (!entry) throw new Error("S21: no accepted extension compaction event");
+      const summary = entry.summary ?? "";
+      const details = (entry.details ?? {}) as Record<string, any>;
+      if (!summary.includes(MANIFEST_HEADING)) throw new Error("S21: VerbatimManifest heading missing");
+      if (!summary.includes(longPath)) throw new Error("S21: >260 path missing from summary");
+      if (!summary.includes(digest)) throw new Error("S21: SHA-256 digest missing from summary");
+      if (!summary.includes(koreanConstraint)) throw new Error("S21: Korean constraint missing from summary");
+      if (!summary.includes("C:\\prior\\legacy.ts")) throw new Error("S21: prior summary literal missing");
+      if (summary.includes(canary)) throw new Error("S21: secret canary leaked into summary");
+      if (details.earlyCompaction?.manifest !== true) throw new Error("S21: earlyCompaction.manifest !== true");
+      const verified = verifyVerbatimManifest(details.verbatimManifestSealed);
+      if (!verified.ok) throw new Error(`S21: sealed manifest invalid: ${verified.reasons.join(",")}`);
+      worker.artifacts.s21 = {
+        manifestPaths: details.verbatimManifest?.windowsPaths?.length ?? 0,
+        manifestDigests: details.verbatimManifest?.sha256Digests?.length ?? 0,
+        manifestKorean: details.verbatimManifest?.koreanSentences?.length ?? 0,
+        canaryLeaked: summary.includes(canary),
+        sealedVerified: verified.ok,
+      };
+      return `notes+manifest boundary apply ok; literals preserved; canaryLeaked=false; sealedVerified=true`;
+    } finally {
+      if (kit) await worker.dispose(kit);
+    }
+  });
+}
+
 async function openStockSessionFile(worker: Worker, file: string): Promise<void> {
   await worker.scenario("S8-open", async () => {
     let kit: SessionKit | undefined;
@@ -1755,6 +1834,9 @@ async function main(): Promise<void> {
         break;
       case "SLOTS":
         await armSlots(worker);
+        break;
+      case "AM":
+        await armAM(worker);
         break;
       case "S8-OPEN":
         if (!cfg.s8SessionFile) throw new Error("S8-OPEN needs s8SessionFile");

@@ -58,6 +58,8 @@ import {
 /** `<agentDir>/early-compaction/config.json`, defaults applied. */
 export interface ExtensionConfig {
   mode: CompactionMode;
+  manifest?: boolean;
+  manifestMaxChars?: number;
   policy: PolicyConfig;
   allowRpcInteractive: boolean;
   /** Set when a config file existed but could not be used in full. */
@@ -100,6 +102,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function defaultConfig(): ExtensionConfig {
   return {
     mode: "notes",
+    manifest: false,
     policy: resolvePolicyConfig({}),
     allowRpcInteractive: false,
   };
@@ -113,9 +116,33 @@ export function resolveExtensionConfig(value: unknown): ExtensionConfig {
     return { ...defaults, configIssue: "invalid" };
   }
 
-  const mode: CompactionMode = value.mode === "rewrite" ? "rewrite" : "notes";
-  let policy = defaults.policy;
   let configIssue: ExtensionConfig["configIssue"];
+  let mode: CompactionMode = "notes";
+  if (value.mode === "rewrite" || value.mode === "notes+manifest" || value.mode === "notes") {
+    mode = value.mode;
+  } else if (value.mode !== undefined) {
+    configIssue = "invalid";
+  }
+
+  let manifest = mode === "notes+manifest";
+  if (typeof value.manifest === "boolean") {
+    manifest = value.manifest;
+  } else if (value.manifest !== undefined) {
+    configIssue = "invalid";
+  }
+
+  let manifestMaxChars: number | undefined;
+  if (
+    typeof value.manifestMaxChars === "number" &&
+    Number.isFinite(value.manifestMaxChars) &&
+    value.manifestMaxChars >= 0
+  ) {
+    manifestMaxChars = Math.floor(value.manifestMaxChars);
+  } else if (value.manifestMaxChars !== undefined) {
+    configIssue = "invalid";
+  }
+
+  let policy = defaults.policy;
   try {
     policy = resolvePolicyConfig(value.policy ?? {});
   } catch {
@@ -124,6 +151,8 @@ export function resolveExtensionConfig(value: unknown): ExtensionConfig {
   }
   return {
     mode,
+    manifest,
+    ...(manifestMaxChars !== undefined ? { manifestMaxChars } : {}),
     policy,
     allowRpcInteractive: value.allowRpcInteractive === true,
     configIssue,
@@ -332,7 +361,14 @@ export function createEarlyCompactionExtension(
 
       controller = new JobController({
         gate: effectiveGate,
-        config: { mode: config.mode, policy: config.policy },
+        config: {
+          mode: config.mode,
+          manifest: config.manifest,
+          ...(config.manifestMaxChars !== undefined
+            ? { manifestMaxChars: config.manifestMaxChars }
+            : {}),
+          policy: config.policy,
+        },
         metrics,
         surface,
         cache,

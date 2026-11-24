@@ -22,6 +22,10 @@ import {
   type GenerateCompleteOptions,
   type GenerateContext,
 } from "../src/generate";
+import {
+  MANIFEST_HEADING,
+  verifyVerbatimManifest,
+} from "../src/verbatim-manifest";
 import type { PreparedSource } from "../src/prepare";
 
 const SUMMARY_MODEL = "summarizer";
@@ -124,6 +128,7 @@ interface FakeRegistryOptions {
   findModel?: (provider: string, modelId: string) => Model<Api> | undefined;
   auth?: GenerateAuth;
   branch?: unknown[];
+  sessionId?: string;
   complete?: (
     model: Model<Api>,
     context: Context,
@@ -165,7 +170,10 @@ function makeContext(options: FakeRegistryOptions = {}) {
           : assistant(NOTES_OUTPUT, { outputTokens: 120 });
       },
     },
-    sessionManager: { getBranch: () => options.branch ?? [] },
+    sessionManager: {
+      getBranch: () => options.branch ?? [],
+      getSessionId: () => options.sessionId,
+    },
   };
   return { ctx, calls };
 }
@@ -192,6 +200,45 @@ function conversationText(context: Context): string {
   if (!first || first.type !== "text") throw new Error("expected a conversation block");
   return first.text;
 }
+
+describe("provider request identity and failure class", () => {
+  const run = (ctx: GenerateContext) =>
+    generateCompaction({ ctx, kind: "notes", source: source(), jobId: "job-id-1" });
+
+  test("passes the session id to the model call (opencode-go rejects it missing)", async () => {
+    const { ctx, calls } = makeContext({ sessionId: "sess-123" });
+    expect((await run(ctx)).status).toBe("ok");
+    expect(calls[0]!.options.sessionId).toBe("sess-123");
+  });
+
+  test("omits the session id when the session has none", async () => {
+    const { ctx, calls } = makeContext();
+    expect((await run(ctx)).status).toBe("ok");
+    expect("sessionId" in calls[0]!.options).toBe(false);
+  });
+
+  test.each([
+    ["opencode-go API error (429): GoUsageLimitError", "rate-limited"],
+    ["opencode-go API error (503): no body", "unavailable"],
+    ["Connection error.", "unavailable"],
+    ["opencode-go API error (400): MissingSessionID", "rejected"],
+    ["something else", "error"],
+  ] as const)("classifies %p as %p", async (errorMessage, reason) => {
+    const { ctx } = makeContext({
+      complete: async () => ({ ...assistant("", { stopReason: "error" }), errorMessage }),
+    });
+    expect(await run(ctx)).toEqual({ status: "failed", reason });
+  });
+
+  test("classifies a thrown provider error the same way", async () => {
+    const { ctx } = makeContext({
+      complete: async () => {
+        throw new Error("opencode-go API error (429): limit");
+      },
+    });
+    expect(await run(ctx)).toEqual({ status: "failed", reason: "rate-limited" });
+  });
+});
 
 describe("notes generation", () => {
   test("appends one header and keeps the earlier summary byte-for-byte", async () => {
@@ -482,5 +529,175 @@ describe("skip and failure paths", () => {
     const outcome = await pending;
     expect(outcome).toEqual({ status: "aborted" });
     expect("result" in outcome).toBe(false);
+  });
+});
+
+describe("A+M notes+manifest integration", () => {
+  const digest = "0123456789abcdef".repeat(4);
+  const longPath = String.raw`\\?\D:\very  long` + "\\" + "x".repeat(255) + ".json";
+  const koreanConstraint = "뷁 문구와 힣 경로는 절대 삭제하지 마세요.";
+  const canary = "sk-test-canary-first-write-999";
+
+  test("extracts raw literals before serializer truncation, redacts secrets, seals integrity, and keeps notes fallback when manifest is omitted", async () => {
+    const rawSpan = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `${koreanConstraint}\n경로: ${longPath}\n비밀: ${canary}`,
+          },
+        ],
+        timestamp: 1,
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "t1",
+            name: "read",
+            arguments: {
+              blob: "a".repeat(2200) + ` ${digest} ` + "b".repeat(500),
+              path: String.raw`C:\staging\double  space\target.json`,
+            },
+          },
+        ],
+        timestamp: 2,
+      },
+    ] as unknown as PreparedSource["spanMessages"];
+
+    const { ctx: plainCtx } = makeContext({ sessionId: "sess-plain" });
+    const plain = await generateCompaction({
+      ctx: plainCtx,
+      kind: "notes",
+      source: source({ spanMessages: rawSpan }),
+      jobId: "job-plain",
+    });
+    expect(plain.status).toBe("ok");
+    if (plain.status !== "ok") return;
+    expect(plain.result.summary).not.toContain(MANIFEST_HEADING);
+    expect(plain.result.details?.verbatimManifest).toBeUndefined();
+
+    const { ctx } = makeContext({ sessionId: "sess-am" });
+    const am = await generateCompaction({
+      ctx,
+      kind: "notes",
+      manifest: true,
+      source: source({ spanMessages: rawSpan, compactionSpanIndex: 1 }),
+      jobId: "job-am",
+    });
+    expect(am.status).toBe("ok");
+    if (am.status !== "ok") return;
+
+    expect(am.result.summary).toContain(MANIFEST_HEADING);
+    expect(am.result.summary).toContain(longPath);
+    expect(am.result.summary).toContain(digest);
+    expect(am.result.summary).toContain(koreanConstraint);
+    expect(am.result.summary).not.toContain(canary);
+    expect(am.result.details?.earlyCompaction.manifest).toBe(true);
+    expect(am.result.details?.verbatimManifest?.windowsPaths).toContain(longPath);
+    expect(am.result.details?.verbatimManifest?.sha256Digests).toContain(digest);
+    expect(am.result.details?.verbatimManifestSealed).toBeDefined();
+    expect(
+      verifyVerbatimManifest(am.result.details?.verbatimManifestSealed, {
+        expectedSessionId: "sess-am",
+        expectedSpanIndex: 1,
+      }).ok,
+    ).toBe(true);
+  });
+
+  test("merges prior manifest across multi-compaction notes and rewrite-consolidate without duplicate headings", async () => {
+    const firstDigest = "abcdef0123456789".repeat(4);
+    const secondDigest = "1122334455667788".repeat(4);
+    const firstSpan = [
+      { role: "user", content: [{ type: "text", text: `첫번째 C:\\repo\\first.ts ${firstDigest} 유지하세요.` }], timestamp: 1 },
+    ] as unknown as PreparedSource["spanMessages"];
+    const secondSpan = [
+      { role: "user", content: [{ type: "text", text: `두번째 C:\\repo\\second.ts ${secondDigest} 유지하세요.` }], timestamp: 2 },
+    ] as unknown as PreparedSource["spanMessages"];
+
+    const { ctx: ctx1 } = makeContext({ sessionId: "sess-multi" });
+    const round1 = await generateCompaction({
+      ctx: ctx1,
+      kind: "notes",
+      manifest: true,
+      source: source({ previousSummary: "BASE", spanMessages: firstSpan, compactionSpanIndex: 0 }),
+      jobId: "job-r1",
+    });
+    expect(round1.status).toBe("ok");
+    if (round1.status !== "ok") return;
+
+    const { ctx: ctx2 } = makeContext({ sessionId: "sess-multi" });
+    const round2 = await generateCompaction({
+      ctx: ctx2,
+      kind: "notes",
+      manifest: true,
+      source: source({
+        previousSummary: round1.result.summary,
+        previousManifest: round1.result.details?.verbatimManifest,
+        spanMessages: secondSpan,
+        compactionSpanIndex: 1,
+      }),
+      jobId: "job-r2",
+    });
+    expect(round2.status).toBe("ok");
+    if (round2.status !== "ok") return;
+
+    const headingMatches = round2.result.summary.match(
+      new RegExp(MANIFEST_HEADING.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"),
+    );
+    expect(headingMatches).toHaveLength(1);
+    expect(round2.result.summary).toContain("C:\\repo\\first.ts");
+    expect(round2.result.summary).toContain("C:\\repo\\second.ts");
+    expect(round2.result.summary).toContain(firstDigest);
+    expect(round2.result.summary).toContain(secondDigest);
+
+    const { ctx: ctx3 } = makeContext({
+      sessionId: "sess-multi",
+      complete: async () => assistant("<summary>\n## 1. Consolidated\n- merged\n</summary>"),
+    });
+    const consolidated = await generateCompaction({
+      ctx: ctx3,
+      kind: "rewrite-consolidate",
+      manifest: true,
+      source: source({
+        previousSummary: round2.result.summary,
+        previousManifest: round2.result.details?.verbatimManifest,
+        spanMessages: [],
+        compactionSpanIndex: 2,
+      }),
+      jobId: "job-r3",
+    });
+    expect(consolidated.status).toBe("ok");
+    if (consolidated.status !== "ok") return;
+    expect(consolidated.result.summary).toContain("C:\\repo\\first.ts");
+    expect(consolidated.result.summary).toContain("C:\\repo\\second.ts");
+    expect(consolidated.result.summary).toContain(firstDigest);
+    expect(consolidated.result.summary).toContain(secondDigest);
+  });
+
+  test("enforces manifestMaxChars and contextWindow budget cap without overflow", async () => {
+    const manyPaths = Array.from({ length: 40 }, (_, i) => `C:\\overflow\\dir-${i}\\artifact-${i}.json`).join("\n");
+    const { ctx } = makeContext({
+      summarizer: makeModel({ contextWindow: 16_000 }),
+    });
+    const bounded = await generateCompaction({
+      ctx,
+      kind: "notes",
+      manifest: true,
+      manifestMaxChars: 400,
+      source: source({
+        spanMessages: [{ role: "user", content: [{ type: "text", text: manyPaths }], timestamp: 1 }] as unknown as PreparedSource["spanMessages"],
+      }),
+      jobId: "job-bounded",
+    });
+    expect(bounded.status).toBe("ok");
+    if (bounded.status !== "ok") return;
+    expect(bounded.result.details?.earlyCompaction.manifestTruncated).toBe(true);
+    const manifestIdx = bounded.result.summary.indexOf(MANIFEST_HEADING);
+    expect(manifestIdx).toBeGreaterThan(-1);
+    expect(bounded.result.summary.slice(manifestIdx).length).toBeLessThanOrEqual(400);
+    expect(verifyVerbatimManifest(bounded.result.details?.verbatimManifestSealed).ok).toBe(true);
   });
 });

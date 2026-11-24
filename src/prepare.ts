@@ -33,6 +33,14 @@ import {
   type Usage,
 } from "@earendil-works/pi-ai";
 import { computeEffectiveKeepRecentTokens } from "./policy";
+import {
+  extractVerbatimManifest,
+  isValidPlainManifest,
+  mergeVerbatimManifests,
+  verifyVerbatimManifest,
+  type RawMessage,
+  type VerbatimManifest,
+} from "./verbatim-manifest";
 
 type SessionMessageEntry = Extract<SessionEntry, { type: "message" }>;
 
@@ -58,6 +66,12 @@ export interface PrepareSourceInput {
  */
 export interface PreparedSource {
   previousSummary?: string;
+  /** Prior verified manifest (or literals recovered from `previousSummary`) for multi-compaction continuity. */
+  previousManifest?: VerbatimManifest;
+  /** Set when a prior sealed manifest failed integrity verification and fell back to summary text extraction. */
+  previousManifestRejected?: boolean;
+  /** Number of prior compaction entries seen on the branch (span index for manifest sealing). */
+  compactionSpanIndex?: number;
   spanMessages: SessionMessageEntry["message"][];
   firstKeptEntryId: string;
   tokensBefore: number;
@@ -213,8 +227,37 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
   const previousSummary =
     previousCompaction?.type === "compaction" ? previousCompaction.summary : undefined;
 
+  let previousManifest: VerbatimManifest | undefined;
+  let previousManifestRejected = false;
+  if (previousCompaction?.type === "compaction") {
+    const details = (previousCompaction as { details?: Record<string, unknown> }).details;
+    const sealed = details && typeof details === "object" ? details.verbatimManifestSealed : undefined;
+    const plain = details && typeof details === "object" ? details.verbatimManifest : undefined;
+    if (sealed !== undefined) {
+      const checked = verifyVerbatimManifest(sealed);
+      if (checked.ok) {
+        previousManifest = checked.manifest;
+      } else {
+        previousManifestRejected = true;
+      }
+    } else if (isValidPlainManifest(plain)) {
+      previousManifest = plain;
+    }
+    if (previousSummary) {
+      const fromSummary = extractVerbatimManifest([{ summary: previousSummary }] as readonly RawMessage[]);
+      previousManifest = previousManifest
+        ? mergeVerbatimManifests(previousManifest, fromSummary)
+        : fromSummary;
+    }
+  }
+
+  const compactionSpanIndex = branchEntries.filter((entry) => entry.type === "compaction").length;
+
   return {
     previousSummary,
+    ...(previousManifest ? { previousManifest } : {}),
+    ...(previousManifestRejected ? { previousManifestRejected } : {}),
+    compactionSpanIndex,
     spanMessages,
     firstKeptEntryId: firstKeptEntry.id,
     tokensBefore: estimateProjectedContextTokens(projection, branchEntries),

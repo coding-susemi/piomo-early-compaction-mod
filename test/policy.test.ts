@@ -601,6 +601,21 @@ describe("nextJobKind", () => {
     ).toBe("rewrite");
   });
 
+  test("notes+manifest mode behaves like notes for rewrite-first, notes, and rewrite-consolidate", () => {
+    expect(
+      nextJobKind({ hasCompactionEntry: false, mode: "notes+manifest", summaryTokens: 0, notesBlocks: 0 }),
+    ).toBe("rewrite-first");
+    expect(
+      nextJobKind({ hasCompactionEntry: true, mode: "notes+manifest", summaryTokens: 8_191, notesBlocks: 3 }),
+    ).toBe("notes");
+    expect(
+      nextJobKind({ hasCompactionEntry: true, mode: "notes+manifest", summaryTokens: 8_192, notesBlocks: 3 }),
+    ).toBe("rewrite-consolidate");
+    expect(
+      nextJobKind({ hasCompactionEntry: true, mode: "notes+manifest", summaryTokens: 0, notesBlocks: 4 }),
+    ).toBe("rewrite-consolidate");
+  });
+
   test("config override changes the consolidation floors", () => {
     const config = resolvePolicyConfig({ consolidateSummaryTokens: 100, consolidateNotesBlocks: 2 });
     expect(

@@ -296,4 +296,72 @@ describe("prepareSource", () => {
     expect(keepRecentEff).toBe(30_000);
     expect(keepRecentEff).toBeGreaterThan(20_000);
   });
+
+  test("recovers previousManifest from sealed compaction details and rejects tampered seals", async () => {
+    const { sealVerbatimManifest, extractVerbatimManifest } = await import("../src/verbatim-manifest");
+    const branch = new Branch();
+    branch.user("u".repeat(2_000));
+    branch.assistant("a".repeat(2_000));
+    const retained = branch.user("u".repeat(2_000));
+    branch.assistant("a".repeat(2_000));
+
+    const priorMsg = [{ role: "user", content: "보존 경로 C:\\prior\\keep.ts 유지." }];
+    const extracted = extractVerbatimManifest(priorMsg);
+    const sealed = sealVerbatimManifest(extracted, {
+      sessionId: "sess-prep",
+      spanIndex: 0,
+      notesText: "Prior notes.",
+    });
+
+    const validBranch = new Branch();
+    for (const e of branch.entries) validBranch.entries.push(e);
+    validBranch.entries.push({
+      id: "c-valid",
+      parentId: validBranch.entries.at(-1)!.id,
+      timestamp: TIMESTAMP,
+      type: "compaction",
+      summary: "Prior notes.",
+      firstKeptEntryId: retained.id,
+      tokensBefore: 1,
+      details: { verbatimManifest: extracted, verbatimManifestSealed: sealed },
+    } as unknown as SessionEntry);
+    validBranch.user("u".repeat(2_000));
+    validBranch.assistant("a".repeat(2_000));
+
+    const validPrepared = prepareSource({
+      branchEntries: validBranch.entries,
+      contextWindow: 200_000,
+      thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 2_000, reserveTokens: 16_384 },
+    });
+    expect(validPrepared?.previousManifest?.windowsPaths).toContain("C:\\prior\\keep.ts");
+    expect(validPrepared?.previousManifestRejected).toBeUndefined();
+
+    const tamperedBranch = new Branch();
+    for (const e of branch.entries) tamperedBranch.entries.push(e);
+    tamperedBranch.entries.push({
+      id: "c-tamper",
+      parentId: tamperedBranch.entries.at(-1)!.id,
+      timestamp: TIMESTAMP,
+      type: "compaction",
+      summary: "Prior notes without path.",
+      firstKeptEntryId: retained.id,
+      tokensBefore: 1,
+      details: {
+        verbatimManifest: extracted,
+        verbatimManifestSealed: { ...sealed, manifestDigest: "0".repeat(64) },
+      },
+    } as unknown as SessionEntry);
+    tamperedBranch.user("u".repeat(2_000));
+    tamperedBranch.assistant("a".repeat(2_000));
+
+    const tamperedPrepared = prepareSource({
+      branchEntries: tamperedBranch.entries,
+      contextWindow: 200_000,
+      thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 2_000, reserveTokens: 16_384 },
+    });
+    expect(tamperedPrepared?.previousManifestRejected).toBe(true);
+    expect(tamperedPrepared?.previousManifest?.windowsPaths ?? []).not.toContain("C:\\prior\\keep.ts");
+  });
 });

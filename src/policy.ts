@@ -574,8 +574,13 @@ export function applyDecision(input: ApplyDecisionInput): ApplyRoute {
 // Next job kind
 // ---------------------------------------------------------------------------
 
-export type CompactionMode = "notes" | "rewrite";
+export type CompactionMode = "notes" | "notes+manifest" | "rewrite";
 export type JobKind = "rewrite-first" | "rewrite-consolidate" | "rewrite" | "notes";
+
+/** True for notes-based modes (`notes` and `notes+manifest`). */
+export function isNotesMode(mode: CompactionMode): boolean {
+  return mode === "notes" || mode === "notes+manifest";
+}
 
 export interface NextJobKindInput {
   /** True when the branch carries a compaction entry (previous summary exists). */
@@ -587,9 +592,9 @@ export interface NextJobKindInput {
 }
 
 /**
- * rewrite-first when there is no previous summary; in notes mode, consolidate
- * after 4 notes blocks or 8192 summary tokens; rewrite when the mode says so;
- * otherwise append notes.
+ * rewrite-first when there is no previous summary; in notes/notes+manifest mode,
+ * consolidate after 4 notes blocks or 8192 summary tokens; rewrite when the
+ * mode says so; otherwise append notes.
  */
 export function nextJobKind(input: NextJobKindInput): JobKind {
   const config = input.config ?? DEFAULTS;
@@ -597,7 +602,7 @@ export function nextJobKind(input: NextJobKindInput): JobKind {
     return "rewrite-first";
   }
   if (
-    input.mode === "notes" &&
+    isNotesMode(input.mode) &&
     (input.summaryTokens >= config.consolidateSummaryTokens || input.notesBlocks >= config.consolidateNotesBlocks)
   ) {
     return "rewrite-consolidate";

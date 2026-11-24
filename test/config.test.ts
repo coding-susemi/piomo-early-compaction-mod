@@ -73,4 +73,26 @@ describe("resolveExtensionConfig", () => {
     expect(config.configIssue).toBe("invalid");
     expect(config.mode).toBe("rewrite");
   });
+
+  test("notes+manifest mode enables manifest by default and manifest boolean overrides notes", () => {
+    const nm = resolveExtensionConfig({ schema: 1, mode: "notes+manifest" });
+    expect(nm.mode).toBe("notes+manifest");
+    expect(nm.manifest).toBe(true);
+    expect(nm.configIssue).toBeUndefined();
+
+    const optIn = resolveExtensionConfig({ schema: 1, mode: "notes", manifest: true, manifestMaxChars: 4096 });
+    expect(optIn.mode).toBe("notes");
+    expect(optIn.manifest).toBe(true);
+    expect(optIn.manifestMaxChars).toBe(4096);
+    expect(optIn.configIssue).toBeUndefined();
+
+    const plainNotes = resolveExtensionConfig({ schema: 1, mode: "notes" });
+    expect(plainNotes.mode).toBe("notes");
+    expect(plainNotes.manifest).toBe(false);
+    expect(plainNotes.configIssue).toBeUndefined();
+
+    const badManifest = resolveExtensionConfig({ schema: 1, mode: "notes", manifest: "yes" });
+    expect(badManifest.configIssue).toBe("invalid");
+    expect(badManifest.manifest).toBe(false);
+  });
 });

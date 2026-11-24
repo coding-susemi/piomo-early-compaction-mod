@@ -29,7 +29,7 @@ const DIST = path.join(REPO, "dist", "early-compaction.js");
 const OUT_DIR = path.join(REPO, "qa", "out");
 const REPORT_PATH = path.join(OUT_DIR, "isolated-report.json");
 const BROKEN_REPORT_PATH = path.join(OUT_DIR, "isolated-broken-report.json");
-const OMO_SOURCE = "C:/Users/USER/.omo-stable-500/home/.omo/agent/extensions/omo-compaction-model.ts";
+const OMO_SOURCE = process.env.PIOMO_QA_OMO_SOURCE || "C:/Users/USER/.omo-stable-500/home/.omo/agent/extensions/omo-compaction-model.ts";
 // The coordination mod source built for the coexistence arms; point it at the checkout that
 // supports the installed senpi (for example a port worktree before it is merged).
 const CM_ROOT = process.env.PIOMO_QA_CM_ROOT || "C:/Users/USER/orca/projects/piomo-agent-coordination-mod";
@@ -387,6 +387,10 @@ async function main(): Promise<void> {
     run("RELOAD-PARKED", { armDir: fs.mkdtempSync(path.join(root, "arm-reload-")) });
     run("TWO-SESSIONS", { armDir: fs.mkdtempSync(path.join(root, "arm-two-")) });
     run("SLOTS", { armDir: fs.mkdtempSync(path.join(root, "arm-slots-")) });
+    run("AM", {
+      armDir: fs.mkdtempSync(path.join(root, "arm-AM-")),
+      config: { mode: "notes+manifest", manifest: true, policy: {}, allowRpcInteractive: false },
+    });
 
     const guard = guardCheck();
 
@@ -463,6 +467,8 @@ async function main(): Promise<void> {
     put("S11", s11?.pass === true, s11?.observable ?? "missing", s11?.details);
     const s12 = fromChild(children["TWO-SESSIONS"], "S12");
     put("S12", s12?.pass === true, s12?.observable ?? "missing", s12?.details);
+    const s21 = fromChild(children.AM, "S21");
+    put("S21", s21?.pass === true, s21?.observable ?? "missing", s21?.details);
 
     const c1 = children["C-omo-mod"];
     const c2 = children["C-mod-omo"];
@@ -501,11 +507,15 @@ async function main(): Promise<void> {
         !childFailed(h2) &&
         h1.scenarios.filter((scenario) => scenario.id.startsWith("H-")).length === 3 &&
         h2.scenarios.filter((scenario) => scenario.id.startsWith("H-")).length === 3,
+      AM:
+        children.AM?.pass === true &&
+        s21?.pass === true &&
+        !childFailed(children.AM),
     };
 
     let allPass =
       Object.keys(armPass).every((arm) => armPass[arm]) &&
-      Array.from({ length: 20 }, (_, index) => `S${index + 1}`).every((id) => scenarioMap[id]?.pass === true) &&
+      Array.from({ length: 21 }, (_, index) => `S${index + 1}`).every((id) => scenarioMap[id]?.pass === true) &&
       Object.values(scenarioMap).every((scenario) => scenario.pass);
 
     for (const child of Object.values(children)) {
