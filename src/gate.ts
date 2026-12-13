@@ -16,9 +16,10 @@
  * filesystem or the real senpi package. Silent dormancy never calls `warn`,
  * so it produces no UI output.
  */
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fingerprintKeys, packageFingerprints, type Fingerprints } from "./fingerprints";
+export { QUALIFIED_FILES, QUALIFIED_FILES_PATH, qualifiedFilesDirectory, type QualifiedFile } from "./fingerprints";
 import {
   ExtensionRunner,
   VERSION,
@@ -35,26 +36,6 @@ export const EARLY_COMPACTION_ENV = "PIOMO_EARLY_COMPACTION";
 
 /** Schema version of `<agentDir>/early-compaction/qualified.json`. */
 export const QUALIFIED_SCHEMA = 1;
-
-/** The five builtin compaction files covered by the fingerprint check. */
-export const QUALIFIED_FILES = [
-  "prompts.js",
-  "task-intent.js",
-  "policy.js",
-  "idle.js",
-  "speculative.js",
-] as const;
-
-export type QualifiedFile = (typeof QUALIFIED_FILES)[number];
-
-/** Directory of the builtin files, relative to `getPackageDir()`. */
-export const QUALIFIED_FILES_PATH = [
-  "dist",
-  "core",
-  "extensions",
-  "builtin",
-  "compaction",
-] as const;
 
 export type GateReason =
   | "env"
@@ -94,9 +75,7 @@ export interface GateDeps {
   /** Parsed `qualified.json`, or undefined when it is missing/unreadable. */
   readonly qualifiedSnapshot: unknown;
   /** Actual sha256 of each installed builtin file; absent = missing file. */
-  readonly installedFingerprints: Readonly<
-    Partial<Record<QualifiedFile, string>>
-  >;
+  readonly installedFingerprints: Readonly<Fingerprints>;
   /** Names of missing capabilities; empty = complete. */
   readonly capabilityProbe: () => readonly string[];
   /** Todo-8 override self-test result (or a thunk for lazy evaluation). */
@@ -109,7 +88,7 @@ export interface GateDeps {
 export interface QualifiedEntry {
   /** `engineBuildIdentity().text` at qualification time. */
   readonly identity: string;
-  readonly fingerprints: Readonly<Record<QualifiedFile, string>>;
+  readonly fingerprints: Readonly<Fingerprints>;
 }
 
 /** The qualified.json document shape shared with todo 13. */
@@ -149,7 +128,9 @@ export function isQualifiedSnapshot(
     }
     const fingerprints = asRecord(entry.fingerprints);
     if (fingerprints === undefined) return false;
-    for (const file of QUALIFIED_FILES) {
+    const keys = fingerprintKeys(fingerprints);
+    if (Object.keys(fingerprints).length !== keys.length) return false;
+    for (const file of keys) {
       const hash = fingerprints[file];
       if (typeof hash !== "string" || !SHA256_RE.test(hash)) return false;
     }
@@ -161,7 +142,7 @@ export function isQualifiedSnapshot(
 export function isQualified(
   snapshot: unknown,
   version: string,
-  installed: Readonly<Partial<Record<QualifiedFile, string>>>,
+  installed: Readonly<Fingerprints>,
 ): boolean {
   if (!isQualifiedSnapshot(snapshot)) return false;
   if (!Object.hasOwn(snapshot.versions, version)) return false;
@@ -169,7 +150,7 @@ export function isQualified(
   const entry = snapshot.versions[version];
   if (entry === undefined) return false;
 
-  for (const file of QUALIFIED_FILES) {
+  for (const file of fingerprintKeys(entry.fingerprints)) {
     if (installed[file] !== entry.fingerprints[file]) return false;
   }
   return true;
@@ -188,11 +169,6 @@ export function parseQualifiedSnapshot(
   }
 }
 
-/** Path of `<packageDir>/dist/core/extensions/builtin/compaction`. */
-export function qualifiedFilesDirectory(packageDir: string): string {
-  return join(packageDir, ...QUALIFIED_FILES_PATH);
-}
-
 /** Path of `<agentDir>/early-compaction/qualified.json`. */
 export function qualifiedFilePath(agentDir: string): string {
   return join(agentDir, "early-compaction", "qualified.json");
@@ -201,19 +177,13 @@ export function qualifiedFilePath(agentDir: string): string {
 /** sha256 of the installed builtin files; a missing file stays absent. */
 export function readInstalledFingerprints(
   packageDir: string = getPackageDir(),
-): Partial<Record<QualifiedFile, string>> {
-  const directory = qualifiedFilesDirectory(packageDir);
-  const fingerprints: Partial<Record<QualifiedFile, string>> = {};
-  for (const file of QUALIFIED_FILES) {
-    try {
-      fingerprints[file] = createHash("sha256")
-        .update(readFileSync(join(directory, file)))
-        .digest("hex");
-    } catch {
-      // Missing/unreadable file: leave the key absent so isQualified fails.
-    }
+): Fingerprints {
+  try {
+    return packageFingerprints(packageDir);
+  } catch {
+    // Missing or unrecognized artifacts can never satisfy the gate.
+    return {};
   }
-  return fingerprints;
 }
 
 /** Read and validate qualified.json; missing or unreadable yields undefined. */

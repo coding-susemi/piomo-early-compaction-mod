@@ -205,6 +205,49 @@ describe("provider request identity and failure class", () => {
   const run = (ctx: GenerateContext) =>
     generateCompaction({ ctx, kind: "notes", source: source(), jobId: "job-id-1" });
 
+  test("OpenCode Go resolves session credentials and inherits intent from async history", async () => {
+    const model = makeModel({ provider: "opencode-go", id: "deepseek-v4.1-flash" });
+    const { ctx } = makeContext({
+      settings: { model: "opencode-go/deepseek-v4.1-flash" },
+      summarizer: model,
+      complete: async (selected, _, options) => {
+        if (selected.baseUrl !== "https://session.example.test" ||
+            options.sessionId !== "ec-session" || options.extraBody?.route !== "session") {
+          throw new Error("400 wrong route");
+        }
+        return assistant("<summary>handoff</summary>");
+      },
+    });
+    const outcome = await run({
+      ...ctx,
+      sessionManager: {
+        getSessionId: () => "ec-session",
+        getBranch: async () => [{ details: { schema: "senpi.compaction.summary.v1", taskIntent: "finish EC" } }],
+      },
+      modelRegistry: {
+        ...ctx.modelRegistry,
+        getApiKeyAndHeaders: async (_, session) => session?.sessionId === "ec-session"
+          ? { ok: true, baseUrl: "https://session.example.test", extraBody: { route: "session" } }
+          : { ok: false },
+      },
+    });
+    expect(outcome).toMatchObject({ status: "ok", result: { details: { taskIntent: "finish EC" } } });
+  });
+
+  test("an empty length stop still triggers the truncated rewrite route", async () => {
+    const { ctx } = makeContext({ complete: async () => assistant("", { stopReason: "length" }) });
+    expect(await generateCompaction({ctx, kind: "rewrite", source: source(), jobId: "cut"}))
+      .toEqual({ status: "failed", reason: "truncated" });
+  });
+
+  test.each([[429, "rate-limited"], [503, "unavailable"], [400, "rejected"]] as const)(
+    "keeps structured provider status %i without exposing the payload",
+    async (status, reason) => {
+      const { ctx } = makeContext({ complete: async () => { throw { status, message: "private" }; } });
+      expect(await run(ctx)).toEqual({ status: "failed", reason });
+    },
+  );
+
   test("passes the session id to the model call (opencode-go rejects it missing)", async () => {
     const { ctx, calls } = makeContext({ sessionId: "sess-123" });
     expect((await run(ctx)).status).toBe("ok");

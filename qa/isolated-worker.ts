@@ -344,17 +344,17 @@ class Worker {
     if (settleAfter) await this.settle(kit);
   }
 
-  lastBranchId(kit: SessionKit): string {
-    const branch = kit.getBranch();
+  async lastBranchId(kit: SessionKit): Promise<string> {
+    const branch = await kit.getBranch();
     const last = branch[branch.length - 1];
     if (!last?.id) throw new Error("branch has no leaf entry");
     return last.id;
   }
 
-  seedCompaction(kit: SessionKit, summary: string, taskIntent?: string): string {
+  async seedCompaction(kit: SessionKit, summary: string, taskIntent?: string): Promise<string> {
     const id = kit.session.sessionManager.appendCompaction(
       summary,
-      this.lastBranchId(kit),
+      await this.lastBranchId(kit),
       1000,
       {
         schema: "senpi.compaction.summary.v1",
@@ -376,7 +376,7 @@ class Worker {
     applyCompactionCalls: number;
   }> {
     await kit.prompt(`Seed prompt. ${big(200)}`);
-    this.seedCompaction(
+    await this.seedCompaction(
       kit,
       "BASE SUMMARY\n## 6. Remaining Tasks\n- Base task stays.",
       TASK_INTENT_MARKER,
@@ -467,7 +467,7 @@ async function armA(worker: Worker): Promise<void> {
     try {
       await kit.prompt(`Stock first prompt. ${big(3000)}`);
       await kit.prompt("Stock second prompt.");
-      const log = await kit.readCompactionLog();
+      const log = await kit.readCompactionLog("speculative_started");
       const count = log.filter((event) => event.event === "speculative_started").length;
       worker.artifacts.s6a = { speculativeStarted: count, chatRequests: kit.requests.filter((request) => request.kind === "chat").length };
       if (count < 1) throw new Error(`arm A had ${count} speculative_started events`);
@@ -489,9 +489,10 @@ async function armA(worker: Worker): Promise<void> {
     try {
       await kit.prompt("Stock S7 first prompt.");
       await kit.prompt("Stock S7 second prompt.");
+      const entries = await kit.getEntries();
       const snapshot = {
-        entryTypes: kit.getEntries().map((entry) => entry.type),
-        compactionCount: kit.getEntries().filter((entry) => entry.type === "compaction").length,
+        entryTypes: entries.map((entry) => entry.type),
+        compactionCount: entries.filter((entry) => entry.type === "compaction").length,
         uiStatuses: kit.ui.statuses.filter((entry) => entry.key === "early-compaction").length,
         uiNotices: kit.ui.notices.filter((notice) => notice.message.includes("early-compaction")).length,
       };
@@ -523,9 +524,10 @@ async function armG(worker: Worker): Promise<void> {
       if (modLoaded) throw new Error(`G: the parked mod is still loaded: ${JSON.stringify(kit.loadedExtensions)}`);
       await kit.prompt("Parked S7 first prompt.");
       await kit.prompt("Parked S7 second prompt.");
+      const entries = await kit.getEntries();
       const snapshot = {
-        entryTypes: kit.getEntries().map((entry) => entry.type),
-        compactionCount: kit.getEntries().filter((entry) => entry.type === "compaction").length,
+        entryTypes: entries.map((entry) => entry.type),
+        compactionCount: entries.filter((entry) => entry.type === "compaction").length,
         uiStatuses: kit.ui.statuses.filter((entry) => entry.key === "early-compaction").length,
         uiNotices: kit.ui.notices.filter((notice) => notice.message.includes("early-compaction")).length,
         parked,
@@ -667,7 +669,7 @@ async function armB(worker: Worker): Promise<void> {
       });
       await kit.prompt(`Context edit first prompt. ${big(12000)}`);
       await worker.makeReady(kit, "S4");
-      const firstUser = kit.getBranch().find((entry) => entry.type === "message" && entry.message?.role === "user");
+      const firstUser = (await kit.getBranch()).find((entry) => entry.type === "message" && entry.message.role === "user");
       if (!firstUser) throw new Error("S4: no user entry");
       kit.session.sessionManager.appendContextEdit(firstUser.id, null);
       await worker.settle(kit);
@@ -718,9 +720,10 @@ async function armB(worker: Worker): Promise<void> {
         (event) => event.event === "builtin_compact",
       );
       if (!compacted) throw new Error("S5: the builtin did not compact");
+      const { requests } = kit;
       const requested = await kit.waitFor(
-        () => kit.requests.filter((request) => request.kind === "summary").length >= 2 &&
-          kit.requests.filter((request) => request.kind === "chat").length >= 2,
+        () => requests.filter((request) => request.kind === "summary").length >= 2 &&
+          requests.filter((request) => request.kind === "chat").length >= 2,
       );
       if (!requested) throw new Error("S5: the next prompt did not run after the builtin compaction");
       const summaryIndex = kit.requests.findIndex((request, index) => index > 1 && request.kind === "summary");
@@ -760,7 +763,7 @@ async function armB(worker: Worker): Promise<void> {
       await kit.prompt(`Mod first prompt. ${big(3000)}`);
       await kit.prompt("Mod second prompt.");
       const flags = kit.getCompactionSettings();
-      const log = await kit.readCompactionLog();
+      const log = await kit.readCompactionLog("speculative_started");
       const count = log.filter((event) => event.event === "speculative_started").length;
       const calls = worker.realCalls(kit);
       if (flags?.speculativeEnabled !== false || flags?.idleCompactionEnabled !== false) {
@@ -793,6 +796,7 @@ async function armB(worker: Worker): Promise<void> {
         ],
       });
       const result = await worker.runS1(kit);
+      await kit.session.sessionManager.transcriptCommitted();
       const file = kit.sessionFile();
       if (!file || !fs.existsSync(file)) throw new Error("S8: session file was not persisted");
       const bytes = fs.readFileSync(file, "utf8");
@@ -861,7 +865,7 @@ async function armB(worker: Worker): Promise<void> {
       const executeCompactionCalls = worker.realCalls(kit).executeCompaction;
       kit.releaseSummary();
       await kit.waitFor(() => false, 60);
-      const compactions = kit.getEntries().filter((entry) => entry.type === "compaction").length;
+      const compactions = (await kit.getEntries()).filter((entry) => entry.type === "compaction").length;
       const appliesAfterRelease = worker.events(kit, "apply").length;
       const callsAfterRelease = worker.realCalls(kit);
       if (!aborted) throw new Error("S14: GENERATING job was not aborted");
@@ -1165,9 +1169,9 @@ async function armB(worker: Worker): Promise<void> {
         (event) => event.event === "builtin_compact",
       );
       if (!compacted) throw new Error("S20: builtin threshold compaction did not run");
-      const entry = kit.getEntries().find((candidate) => candidate.type === "compaction");
+      const entry = (await kit.getEntries()).find((candidate) => candidate.type === "compaction");
       const sy = (entry?.details as any)?.structuralYield;
-      if (!sy || typeof sy.savedTokens !== "number" || typeof sy.savingsRatio !== "number") {
+      if (!entry || !sy || typeof sy.savedTokens !== "number" || typeof sy.savingsRatio !== "number") {
         throw new Error("S20: the builtin compaction carried no structuralYield");
       }
       if (sy.savingsRatio <= 0.5) throw new Error(`S20: savingsRatio=${sy.savingsRatio}`);
@@ -1175,8 +1179,9 @@ async function armB(worker: Worker): Promise<void> {
         savedTokens: sy.savedTokens,
         tokensBefore: entry.tokensBefore,
       }));
+      const activeKit = kit;
       const crossing = await kit.waitFor(
-        () => worker.events(kit, "threshold_cross").some((event) => event.U === 173_016),
+        () => worker.events(activeKit, "threshold_cross").some((event) => event.U === 173_016),
       );
       if (!crossing) throw new Error("S20: no threshold_cross after the high-yield compaction");
       const observed = worker.events(kit, "threshold_cross").find((event) => event.U === 173_016);
@@ -1268,7 +1273,7 @@ async function armD(worker: Worker): Promise<void> {
       await kit.prompt("Env dormant second prompt.");
       const gate = worker.events(kit, "gate").at(-1);
       const flags = kit.getCompactionSettings();
-      const log = await kit.readCompactionLog();
+      const log = await kit.readCompactionLog("speculative_started");
       const speculative = log.filter((event) => event.event === "speculative_started").length;
       const warnings = kit.ui.notices.filter(
         (notice) => notice.type === "warning" && notice.message.includes("early-compaction"),
@@ -1412,7 +1417,8 @@ async function armH(worker: Worker, order: OrderEntry[]): Promise<void> {
       const queuedText = `${QUEUED_MARKER} keep this text unchanged.`;
       const beforeQueue = worker.realCalls(kit);
       await kit.session.followUp(queuedText);
-      const pending = await kit.waitFor(() => kit.hasPendingMessages() === true, 200);
+      const activeKit = kit;
+      const pending = await kit.waitFor(() => activeKit.hasPendingMessages() === true, 200);
       if (!pending) throw new Error("H queued: hasPendingMessages never became true");
       worker.clock.fireIntervals();
       await kit.waitFor(() => false, 30);
@@ -1424,7 +1430,7 @@ async function armH(worker: Worker, order: OrderEntry[]): Promise<void> {
       kit.releaseChat();
       await streaming;
       const delivered = await kit.waitFor(
-        () => kit.requests.some((request) => request.kind === "chat" && request.messages.some((message) => message.text === queuedText)),
+        () => activeKit.requests.some((request) => request.kind === "chat" && request.messages.some((message) => message.text === queuedText)),
         400,
       );
       if (!delivered) throw new Error("H queued: the queued message was not delivered unchanged");
@@ -1534,13 +1540,13 @@ async function armReloadParked(worker: Worker): Promise<void> {
       if (after?.speculativeEnabled !== true) throw new Error(`S11: flags after reload ${JSON.stringify(after)}`);
       await kit.prompt(`After reload prompt. ${big(4000)}`);
       await kit.prompt("Speculation trigger prompt.");
-      const log = await kit.readCompactionLog();
+      const log = await kit.readCompactionLog("speculative_started");
       const count = log.filter((event) => event.event === "speculative_started").length;
       if (count < 1) {
         throw new Error(
           `S11: builtin speculation did not return log=${JSON.stringify(log)} requests=${JSON.stringify(
             kit.requests.map((request) => request.kind),
-          )} branch=${kit.getBranch().length} usage=${JSON.stringify(kit.getContextUsage())} extensions=${JSON.stringify(
+          )} branch=${(await kit.getBranch()).length} usage=${JSON.stringify(kit.getContextUsage())} extensions=${JSON.stringify(
             kit.session.extensionRunner?.getExtensionPaths?.(),
           )}`,
         );
@@ -1711,7 +1717,7 @@ async function armAM(worker: Worker): Promise<void> {
       await kit.prompt(
         `Seed literals: ${koreanConstraint}\n경로: ${longPath}\n해시: ${digest}\n비밀: ${canary}`,
       );
-      worker.seedCompaction(
+      await worker.seedCompaction(
         kit,
         "BASE SUMMARY\n## 6. Remaining Tasks\n- Keep prior C:\\prior\\legacy.ts verbatim.",
         TASK_INTENT_MARKER,
@@ -1761,7 +1767,7 @@ async function openStockSessionFile(worker: Worker, file: string): Promise<void>
         sessionFile: file,
         chat: [{ text: "reopened", usage: usage(10_000) }],
       });
-      const context = kit.session.sessionManager.buildSessionContext();
+      const context = await kit.session.sessionManager.buildSessionContext();
       const messages = Array.isArray(context?.messages) ? context.messages : [];
       if (messages.length === 0) throw new Error("S8-open: buildSessionContext returned no messages");
       const calls = worker.realCalls(kit);

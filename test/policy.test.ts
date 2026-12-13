@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pathToFileURL } from "node:url";
+import { installedCompaction } from "./installed-compaction";
 
 import {
   NOTES_HEADER_RE,
@@ -26,10 +26,6 @@ import {
   type StartJobInput,
 } from "../src/policy";
 
-const REFERENCE_POLICY_URL = pathToFileURL(
-  "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi/dist/core/extensions/builtin/compaction/policy.js",
-).href;
-
 interface ReferencePolicy {
   baseThresholdRatioForWindow(contextWindow: number): number;
   computeEffectiveThreshold(contextWindow: number, lastYield?: LastYield | null): number;
@@ -41,9 +37,7 @@ interface ReferencePolicy {
   ): number;
 }
 
-async function referencePolicy(): Promise<ReferencePolicy> {
-  return (await import(REFERENCE_POLICY_URL)) as ReferencePolicy;
-}
+const reference = installedCompaction as ReferencePolicy;
 
 // ---------------------------------------------------------------------------
 // Shared constants
@@ -105,8 +99,7 @@ const EQUIVALENCE_YIELDS: Array<LastYield | undefined> = [
 ];
 
 describe("builtin threshold port", () => {
-  test("window bands match the reference", async () => {
-    const reference = await referencePolicy();
+  test("window bands match the reference", () => {
     expect(EQUIVALENCE_WINDOWS.map(baseThresholdRatioForWindow)).toEqual(
       EQUIVALENCE_WINDOWS.map((window) => reference.baseThresholdRatioForWindow(window)),
     );
@@ -115,8 +108,7 @@ describe("builtin threshold port", () => {
     ]);
   });
 
-  test("computeEffectiveThreshold deep-equals the reference for every window and yield", async () => {
-    const reference = await referencePolicy();
+  test("computeEffectiveThreshold deep-equals the reference for every window and yield", () => {
     const actual: number[] = [];
     const expected: number[] = [];
     for (const window of EQUIVALENCE_WINDOWS) {
@@ -128,8 +120,7 @@ describe("builtin threshold port", () => {
     expect(actual).toEqual(expected);
   });
 
-  test("computeEffectiveKeepRecentTokens deep-equals the reference", async () => {
-    const reference = await referencePolicy();
+  test("computeEffectiveKeepRecentTokens deep-equals the reference", () => {
     const settings = [0, 1_024, 10_000, 20_000, 50_000];
     const ratios = [0, 0.4, 0.6, 0.8];
     const margins = [0.05, 0.1];

@@ -523,7 +523,7 @@ function buildCutWindow(
   // Walk back over adjacent non-context entries and include the previous
   // context-visible entry, so findCutPoint's metadata scan sees the same
   // boundary it would see on the full branch.
-  let cursor = current;
+  let cursor = current === backward.at(-1) ? undefined : current;
   while (cursor && cursor.index >= startIndex) {
     backward.push(cursor);
     const visible =
@@ -538,6 +538,16 @@ function buildCutWindow(
     oldest !== undefined &&
     (oldest.index <= startIndex || !oldestParent || oldestParent.index < startIndex);
 
+  // Preserve the original brief when rebuilding a tail. Otherwise the first
+  // user in the tail is mistaken for the pinned request and charged twice.
+  if (!reachedStart) {
+    let brief: ReplayEntryMeta | undefined;
+    for (let parent = oldestParent; parent && parent.index >= startIndex;
+      parent = parent.parentId ? index.byId.get(parent.parentId) : undefined) {
+      if (parent.role === "user") brief = parent;
+    }
+    if (brief) backward.push(brief);
+  }
   return { metas: backward.slice().reverse(), reachedStart };
 }
 

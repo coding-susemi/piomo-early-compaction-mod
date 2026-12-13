@@ -32,11 +32,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import {
+  AuthStorage,
   convertToLlm,
   estimateTokens,
+  ModelRegistry,
   serializeConversation,
 } from "@code-yeongyu/senpi";
 
@@ -72,8 +74,6 @@ const REPORT_PATH = path.join(OUT_DIR, "real-model-report.json");
 const DRY_RUN_REPORT_PATH = path.join(OUT_DIR, "real-model-dry-run.json");
 const GUARD_FAILED_REPORT_PATH = path.join(OUT_DIR, "real-model-guard-failed.json");
 const AG = "C:/Users/USER/.omo-stable-500/home/.omo/agent";
-const SENPI_ROOT =
-  "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi";
 const MODEL_PROVIDER = "ollama";
 const MODEL_NAME = "deepseek-v4.1-flash";
 const CALL_TIMEOUT_MS = 180_000;
@@ -351,37 +351,9 @@ function copyRegistryStores(tempAgentDir: string): string[] {
   return copied;
 }
 
-interface RegistryLike {
-  find(provider: string, modelId: string): unknown;
-  refresh(): Promise<unknown>;
-  getApiKeyAndHeaders(model: unknown): Promise<{
-    ok: boolean;
-    error?: string;
-    apiKey?: string;
-    headers?: unknown;
-    baseUrl?: string;
-  }>;
-  complete(
-    model: unknown,
-    context: unknown,
-    options: unknown,
-  ): Promise<unknown>;
-}
-
-async function createRegistry(tempAgentDir: string): Promise<RegistryLike> {
-  const load = (absolute: string) => import(pathToFileURL(absolute).href);
-  const [{ AuthStorage }, { ModelRegistry }] = await Promise.all([
-    load(path.join(SENPI_ROOT, "dist/core/auth-storage.js")),
-    load(path.join(SENPI_ROOT, "dist/core/model-registry.js")),
-  ]);
-  const authStorage = (AuthStorage as { create(path?: string): unknown }).create(
-    path.join(tempAgentDir, "auth.json"),
-  );
-  const registry = (
-    ModelRegistry as {
-      create(auth: unknown, modelsJsonPath?: string): RegistryLike;
-    }
-  ).create(authStorage, path.join(tempAgentDir, "models.json"));
+async function createRegistry(tempAgentDir: string): Promise<ModelRegistry> {
+  const authStorage = AuthStorage.create(path.join(tempAgentDir, "auth.json"));
+  const registry = ModelRegistry.create(authStorage, path.join(tempAgentDir, "models.json"));
   await registry.refresh();
   return registry;
 }
@@ -633,9 +605,7 @@ async function main(): Promise<void> {
 
     activeRegistryFiles = copyRegistryStores(tempAgentDir);
     const registry = await createRegistry(tempAgentDir);
-    const model = registry.find(MODEL_PROVIDER, MODEL_NAME) as
-      | { provider?: string; id?: string; maxTokens?: number; contextWindow?: number }
-      | undefined;
+    const model = registry.find(MODEL_PROVIDER, MODEL_NAME);
 
     if (!model) {
       report = {
@@ -656,7 +626,7 @@ async function main(): Promise<void> {
     }
 
     const summaryModel = model;
-    const promptFamily = resolvePromptFamily(summaryModel as never);
+    const promptFamily = resolvePromptFamily(summaryModel);
     const spanMessages = toMessages(fixture.secondHalf);
     const conversation = serializeConversation(convertToLlm(spanMessages));
     const previousSummaryTokens = summaryTokens(fixture.firstHalfSummary);
@@ -764,10 +734,9 @@ async function main(): Promise<void> {
       let calls = 0;
       let lastProviderError: string | undefined;
       const wrappedRegistry: GenerateModelRegistry = {
-        find: (provider, modelId) =>
-          registry.find(provider, modelId) as never,
-        getApiKeyAndHeaders: (targetModel) =>
-          registry.getApiKeyAndHeaders(targetModel) as never,
+        find: (provider, modelId) => registry.find(provider, modelId),
+        getApiKeyAndHeaders: (targetModel, options) =>
+          registry.getApiKeyAndHeaders(targetModel, options),
         complete: async (targetModel, context, options) => {
           const typed = targetModel as { provider?: string; id?: string };
           if (typed.provider !== MODEL_PROVIDER || typed.id !== MODEL_NAME) {
@@ -776,7 +745,7 @@ async function main(): Promise<void> {
           if (calls >= 2) throw new Error("real-model guard: more than two calls");
           calls += 1;
           try {
-            return (await registry.complete(targetModel, context, options)) as never;
+            return await registry.complete(targetModel, context, options);
           } catch (error) {
             lastProviderError = errorText(error);
             throw error;
@@ -790,7 +759,7 @@ async function main(): Promise<void> {
           reserveTokens: RESERVE_TOKENS,
         }),
         modelRegistry: wrappedRegistry,
-        sessionManager: { getBranch: () => [] },
+        sessionManager: { getBranch: async () => [] },
       };
       const source: PreparedSource = {
         previousSummary: fixture.firstHalfSummary,

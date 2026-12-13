@@ -1,20 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { pathToFileURL } from "node:url";
+import { installedCompaction } from "./installed-compaction";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   type SessionEntry,
 } from "@code-yeongyu/senpi";
 import { computeEffectiveKeepRecentTokens } from "../src/policy";
 import { prepareSource, type PrepareSettings } from "../src/prepare";
-
-// Reference implementations are imported in tests only (never from src/).
-const SENPI_ROOT = "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi";
-const compactionRef = await import(
-  pathToFileURL(`${SENPI_ROOT}/dist/core/compaction/compaction.js`).href
-);
-const sessionManagerRef = await import(
-  pathToFileURL(`${SENPI_ROOT}/dist/core/session-manager.js`).href
-);
 
 interface ReferencePreparation {
   firstKeptEntryId: string;
@@ -25,13 +16,13 @@ interface ReferencePreparation {
   previousSummary?: string;
 }
 
-const prepareCompaction = compactionRef.prepareCompaction as (
+const prepareCompaction = installedCompaction.prepareCompaction as (
   entries: SessionEntry[],
   settings: unknown,
   forceProgress?: boolean,
   allowSummaryOnly?: boolean,
 ) => ReferencePreparation | undefined;
-const getSessionContextEntryId = sessionManagerRef.getSessionContextEntryId as (
+const getSessionContextEntryId = installedCompaction.getSessionContextEntryId as (
   message: unknown,
 ) => string | undefined;
 
@@ -249,13 +240,20 @@ describe("prepareSource", () => {
     const branch = new Branch();
     const first = branch.user("u".repeat(2_000));
     const omitted = branch.customMessage("fixture.omitted", "o".repeat(2_000));
-    branch.assistant("a".repeat(2_000));
-    branch.contextEdit(omitted.id, null);
+    const reply = branch.assistant("a".repeat(2_000));
+    const edit = branch.contextEdit(omitted.id, null);
     branch.user("u".repeat(2_000));
     branch.assistant("a".repeat(2_000));
     branch.user("u".repeat(2_000));
     branch.assistant("a".repeat(2_000));
 
+    const pinned = expectParity(branch, { keepRecentTokens: 5_200 });
+    expect(pinned.ours.firstKeptEntryId).toBe(edit.id);
+    expect(pinned.ids).toEqual([first.id, reply.id]);
+
+    // A short brief still lands at the omitted message boundary.
+    if (first.type !== "message" || first.message.role !== "user") throw new Error("expected user");
+    first.message.content = "short";
     const { ours, ids } = expectParity(branch, { keepRecentTokens: 5_200 });
     expect(ours.firstKeptEntryId).toBe(omitted.id);
     expect(ids).toEqual([first.id]);

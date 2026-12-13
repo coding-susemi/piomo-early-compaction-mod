@@ -60,6 +60,16 @@
         "idle.js": "a0314cb8c5fca54d50c4a1568be9cb6998c942284683e112a56703ded6361223",
         "speculative.js": "1307e70f01d7b1e7bfd1354867b58e3cffa0b41c5a0cb31e0206688b5fa39927"
       }
+    },
+    "2026.12.11": {
+      "identity": "2026.12.11",
+      "fingerprints": {
+        "index.js": "660e2e017e4561d29778feecbc9eccf6ce3e8651a7dadf021c1ed00ce524a2fb",
+        "runnerChunk": "72a2020513f05fb21b95ce4fd9779808ec24590a5afdb8c5e6886fd706caaeab",
+        "runtime-manifest.json": "7862f60618f69c94c91b3c0cc477d9699c8ef0b336652aa2f8bad05f00804a88",
+        "session-worker.js": "446607a08d7f33f615f218257f62a67e0d045d731bd6cd41812c39aad8ecd682",
+        "chunks/session-worker.js": "f333a5484f2afbca822ac8c8458231f494c6dd4655d3fc1e9c2c2ea7bcb5dea4"
+      }
     }
   }
 }

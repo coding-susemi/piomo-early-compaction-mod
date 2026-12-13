@@ -63,18 +63,12 @@ import {
   sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { packageFingerprints } from "../src/fingerprints.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSION_FILE = "early-compaction.js";
 const STATE_DIR = "early-compaction";
 const METRICS_PATTERN = /^metrics(?:\.\d+)?\.jsonl$/;
-const QUALIFIED_FILES = [
-  "prompts.js",
-  "task-intent.js",
-  "policy.js",
-  "idle.js",
-  "speculative.js",
-];
 /** Builtin log events that mean a builtin compaction was applied or consumed. */
 const BUILTIN_APPLIED_EVENTS = new Set([
   "idle_applied",
@@ -1052,7 +1046,7 @@ async function qualify(parsed) {
     console.log("qualify: would run bun run qa:isolated");
     console.log(
       "qualify: would record the installed senpi VERSION, engine identity " +
-        `and ${QUALIFIED_FILES.length} builtin fingerprints in ${target}`,
+        `and builtin fingerprints in ${target}`,
     );
     return;
   }
@@ -1066,6 +1060,7 @@ async function qualify(parsed) {
     );
   }
 
+  if (!fakeQa) runBuild();
   const qa = fakeQa
     ? spawnSync(process.execPath, [resolve(fakeQa)], {
         cwd: REPO,
@@ -1088,7 +1083,7 @@ async function qualify(parsed) {
   guard.check();
 
   const senpiDir = locateSenpi();
-  const entryPoint = join(senpiDir, "dist", "index.js");
+  const entryPoint = join(senpiDir, readJson(join(senpiDir, "package.json")).main ?? "dist/index.js");
   let senpi;
   try {
     senpi = await import(pathToFileURL(entryPoint).href);
@@ -1111,23 +1106,14 @@ async function qualify(parsed) {
     );
   }
 
-  const builtinDir = join(
-    senpiDir,
-    "dist",
-    "core",
-    "extensions",
-    "builtin",
-    "compaction",
-  );
-  /** @type {Record<string, string>} */
-  const fingerprints = {};
-  for (const file of QUALIFIED_FILES) {
-    const full = join(builtinDir, file);
-    const hash = hashFile(full);
-    if (hash === null) {
-      throw new CliError(`qualify: installed builtin file is missing: ${full}`);
+  const fingerprints = packageFingerprints(senpiDir);
+  if (!fakeQa) {
+    const tested = readJson(join(REPO, "qa", "out", "isolated-report.json"));
+    if (tested.senpiVersion !== version || tested.identity !== identity ||
+        tested.dist.sha256 !== hashFile(join(REPO, "dist", EXTENSION_FILE)) ||
+        JSON.stringify(tested.fingerprints) !== JSON.stringify(fingerprints)) {
+      throw new CliError("qualify: tested engine or extension differs from the qualification target");
     }
-    fingerprints[file] = hash;
   }
 
   let document = { schema: 1, versions: {} };
@@ -1158,7 +1144,7 @@ async function qualify(parsed) {
   writeJson(target, document);
   guard.check();
   console.log(
-    `qualify: recorded ${version} identity=${identity} fingerprints=${QUALIFIED_FILES.length} in ${target}`,
+    `qualify: recorded ${version} identity=${identity} fingerprints=${Object.keys(fingerprints).length} in ${target}`,
   );
 }
 

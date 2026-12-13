@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { installedCompaction, installedCompactionChunk } from "./installed-compaction";
 
 import {
   MERGED_COMPACTION_PROMPT_BRANCH,
@@ -24,18 +21,11 @@ import {
   sanitizeTaskIntent,
 } from "../src/builtin-port/task-intent";
 
-// The installed builtin files are the reference implementation for this port.
-// Test code only: src/ must never import these paths (scripts/check-imports.mjs).
-const BC_DIR =
-  "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi/dist/core/extensions/builtin/compaction";
-const PROMPTS_PATH = join(BC_DIR, "prompts.js");
-const TASK_INTENT_PATH = join(BC_DIR, "task-intent.js");
+const originalPrompts = installedCompaction;
+const originalTaskIntent = installedCompaction;
 
-const originalPrompts = await import(pathToFileURL(PROMPTS_PATH).href);
-const originalTaskIntent = await import(pathToFileURL(TASK_INTENT_PATH).href);
-
-function sha256File(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 // Four required fixtures plus branch / turn-prefix coverage. Every fixture is
@@ -122,26 +112,54 @@ describe("prompt family port", () => {
     });
   }
 
-  test("prompt-family resolution matches the builtin for Claude and GPT", () => {
-    const models = [
-      { id: "claude-sonnet-4-5", provider: "anthropic" },
-      { id: "gpt-5.5", provider: "openai" },
-      { id: "gpt-5.5", provider: "" },
-      { id: "o3", provider: "custom" },
-      { id: "codex-mini", provider: "custom" },
-      { id: "deepseek-v4.1-flash", provider: "openai" },
-      { id: "anything", provider: "azure-openai" },
-      { id: "strata", provider: "local" },
-      { id: "", provider: "unknown" },
-      {},
-    ];
-    for (const model of models) {
-      expect(resolvePromptFamily(model)).toBe(
-        originalPrompts.resolvePromptFamily(model),
-      );
+  test("the mod preserves explicit model and provider routing", () => {
+    const cases = [
+      [{ id: "claude-sonnet-4-5", provider: "anthropic" }, "claude"],
+      [{ id: "claude-sonnet-4-5" }, "claude"],
+      [{ id: "gpt-5.5", provider: "openai" }, "gpt"],
+      [{ id: "gpt-5.5", provider: "" }, "gpt"],
+      [{ id: "gpt-5.5" }, "gpt"],
+      [{ id: "o3", provider: "custom" }, "gpt"],
+      [{ id: "codex-mini", provider: "custom" }, "gpt"],
+      [{ id: "deepseek-v4.1-flash", provider: "openai" }, "gpt"],
+      [{ id: "anything", provider: "azure-openai" }, "gpt"],
+      [{ id: "strata", provider: "local" }, "claude"],
+      [{ id: "", provider: "unknown" }, "claude"],
+      [{}, "claude"],
+    ] as const;
+    for (const [model, expected] of cases) {
+      expect(resolvePromptFamily(model)).toBe(expected);
     }
-    expect(resolvePromptFamily({ id: "claude-sonnet-4-5" })).toBe("claude");
-    expect(resolvePromptFamily({ id: "gpt-5.5" })).toBe("gpt");
+  });
+
+  test("the actual builtin request matches the port for default Ollama DeepSeek", async () => {
+    const model = { id: "deepseek-v4.1-flash", provider: "ollama", contextWindow: 128_000 };
+    const stopBeforeTransport = new Error("captured builtin provider request");
+    let captured: readonly unknown[] | undefined;
+    await expect(installedCompaction.runExtensionCompaction({
+      cwd: process.cwd(),
+      sessionManager: { getSessionId: () => "offline-compaction-test" },
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "unused-test-key" }),
+        modelRuntime: { stream: () => { throw new Error("test must never reach transport"); } },
+      },
+      prepareProviderRequest(messages: readonly unknown[]) {
+        captured = messages;
+        throw stopBeforeTransport;
+      },
+    }, {
+      model,
+      contextWindow: model.contextWindow,
+      promptVariant: "default",
+      preparation: { settings: {}, messagesToSummarize: [], turnPrefixMessages: [] },
+    })).rejects.toBe(stopBeforeTransport);
+
+    const ours = buildPrompt({ variant: "default", promptFamily: resolvePromptFamily(model) });
+    expect(captured?.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: ours.user }],
+    });
+    expect(ours.user).toContain("PASS 1 - Internal task-intent extraction");
   });
 });
 
@@ -282,30 +300,16 @@ describe("task-intent derivation port", () => {
 
 describe("source fingerprints", () => {
   test("recorded sha256 constants equal the installed sources", () => {
-    expect(sha256File(PROMPTS_PATH)).toBe(PROMPTS_SOURCE_SHA256);
-    expect(sha256File(TASK_INTENT_PATH)).toBe(TASK_INTENT_SOURCE_SHA256);
+    expect(sha256(installedCompactionChunk)).toBe(PROMPTS_SOURCE_SHA256);
+    expect(sha256(installedCompactionChunk)).toBe(TASK_INTENT_SOURCE_SHA256);
     expect(PROMPTS_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
     expect(TASK_INTENT_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   test("a modified copy fingerprints differently from the recorded constant", () => {
-    const dir = mkdtempSync(join(tmpdir(), "builtin-port-fingerprint-"));
-    try {
-      const original = readFileSync(PROMPTS_PATH);
-      const untouchedCopy = join(dir, "prompts-copy.js");
-      writeFileSync(untouchedCopy, original);
-      expect(sha256File(untouchedCopy)).toBe(PROMPTS_SOURCE_SHA256);
-
-      const modified = Buffer.from(original);
-      modified[modified.length - 1] = modified[modified.length - 1]! ^ 0x01;
-      const modifiedCopy = join(dir, "prompts-modified.js");
-      writeFileSync(modifiedCopy, modified);
-
-      expect(readFileSync(modifiedCopy).equals(original)).toBe(false);
-      expect(sha256File(modifiedCopy)).not.toBe(PROMPTS_SOURCE_SHA256);
-      expect(sha256File(modifiedCopy)).toMatch(/^[0-9a-f]{64}$/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const modified = Buffer.from(installedCompactionChunk);
+    modified[modified.length - 1] = modified[modified.length - 1]! ^ 0x01;
+    expect(sha256(modified)).not.toBe(PROMPTS_SOURCE_SHA256);
+    expect(sha256(modified)).toMatch(/^[0-9a-f]{64}$/);
   });
 });

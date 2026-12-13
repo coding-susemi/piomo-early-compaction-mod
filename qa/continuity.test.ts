@@ -80,7 +80,13 @@ function runArm(directory: string, label: string, config: ArmConfig): ArmResult 
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
   const child = spawnSync(process.execPath, [KIT, "--config", configPath, "--out", resultPath], {
     cwd: ROOT,
-    env: { ...process.env, PIOMO_EARLY_COMPACTION: "0" },
+    env: {
+      ...process.env,
+      TMPDIR: directory,
+      TEMP: directory,
+      TMP: directory,
+      PIOMO_EARLY_COMPACTION: "0",
+    },
     timeout: 55_000,
     encoding: "utf8",
     windowsHide: true,
@@ -121,12 +127,17 @@ function normalizedMessages(result: ArmResult): Array<{ role: string; text: stri
   }));
 }
 
-function normalizedEntries(result: ArmResult, includeEnvironmentContext: boolean) {
+function normalizedEntries(
+  result: ArmResult,
+  includeEnvironmentContext: boolean,
+  betweenTurnLifecycle: ReadonlySet<number> = new Set(),
+) {
   return result.entries
     .filter(
-      (entry) =>
-        includeEnvironmentContext ||
-        !(entry.type === "custom_message" && entry.customType === "environment-context"),
+      (entry, index) =>
+        !betweenTurnLifecycle.has(index) &&
+        (includeEnvironmentContext ||
+          !(entry.type === "custom_message" && entry.customType === "environment-context")),
     )
     .map((entry) => {
       if (entry.type === "message") {
@@ -146,6 +157,10 @@ function normalizedEntries(result: ArmResult, includeEnvironmentContext: boolean
         };
       }
       if (entry.type === "custom" || entry.type === "custom_message") {
+        if (entry.customType === "session-lifecycle") {
+          const { state, epoch, epochSealed, completion } = entry.data ?? {};
+          return { type: entry.type, customType: entry.customType, state, epoch, epochSealed, completion: completion?.kind };
+        }
         return { type: entry.type, customType: entry.customType };
       }
       return { type: entry.type };
@@ -176,7 +191,7 @@ function messagesText(request: ProviderRequestRecord | null): string {
 function todoLine(result: ArmResult): string | undefined {
   return messagesText(result.nextRequest)
     .split("\n")
-    .find((line) => line.includes(TODO_MARKER));
+    .find((line) => line.startsWith(`- ${TODO_MARKER}:`));
 }
 
 function hasRestorationDirective(result: ArmResult): boolean {
@@ -195,9 +210,6 @@ test(
   "builtin threshold route and mod-style precomputed apply keep identical continuity",
   async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "piomo-continuity-test-"));
-    const beforeAgentDirs = new Set(
-      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("piomo-continuity-agent-")),
-    );
     try {
       const builtin = runArm(directory, "builtin", { ...COMMON, arm: "builtin" });
       expect(builtin.ok).toBe(true);
@@ -248,12 +260,29 @@ test(
       assertJsonEqual("next-request messages", modMessages, builtinMessages);
       expect(builtin.nextRequest!.systemPrompt).toBe(mod.nextRequest!.systemPrompt);
 
+      // The bundled SDK reports out-of-turn apply as a transient run in the
+      // already sealed first epoch. Verify both records straddle the compaction,
+      // then compare every other entry, including the ordinary lifecycle records.
+      const modCompactionIndex = mod.entries.findIndex((entry) => entry.type === "compaction");
+      const beforeApply = modCompactionIndex - 1;
+      const afterApply = mod.entries.findIndex(
+        (entry, index) => index > modCompactionIndex && entry.customType === "session-lifecycle",
+      );
+      expect(mod.entries[beforeApply]).toMatchObject({
+        type: "custom",
+        customType: "session-lifecycle",
+        data: { state: "running", epoch: 1, epochSealed: true },
+      });
+      expect(mod.entries[afterApply]).toMatchObject({
+        type: "custom",
+        customType: "session-lifecycle",
+        data: { state: "done", epoch: 1, epochSealed: true, completion: { kind: "reply" } },
+      });
       const builtinEntries = normalizedEntries(builtin, false);
-      const modEntries = normalizedEntries(mod, false);
+      const modEntries = normalizedEntries(mod, false, new Set([beforeApply, afterApply]));
       assertJsonEqual("entries", modEntries, builtinEntries);
-      // The only raw entry difference is the standard environment-context
-      // custom message that the SDK re-injects when the apply precedes the
-      // prompt; it carries no continuity data.
+      // Raw entries also retain the environment-context reinjection and the
+      // separately checked lifecycle records.
       const builtinEntriesRaw = normalizedEntries(builtin, true);
       const modEntriesRaw = normalizedEntries(mod, true);
       const rawEntriesEqual = JSON.stringify(modEntriesRaw) === JSON.stringify(builtinEntriesRaw);
@@ -291,6 +320,7 @@ test(
           accepted_differences: {
             core_route_restoration_directive: hasRestorationDirective(core),
             environment_context_reinjected_by_mod_timing: !rawMessagesEqual,
+            mod_between_turn_apply_lifecycle: ["running", "done"],
           },
           stale_apply: mod.apply?.stale,
           arms: [builtin, mod, core].map((result) => ({
@@ -301,12 +331,13 @@ test(
       );
 
       for (const result of [builtin, mod, core]) {
+        expect(path.relative(directory, path.dirname(result.cleanup.tempDir))).toBe("");
         expect(result.cleanup.tempDirRemoved).toBe(true);
         expect(fs.existsSync(result.cleanup.tempDir)).toBe(false);
       }
       const leaked = fs
-        .readdirSync(os.tmpdir())
-        .filter((name) => name.startsWith("piomo-continuity-agent-") && !beforeAgentDirs.has(name));
+        .readdirSync(directory)
+        .filter((name) => name.startsWith("piomo-continuity-agent-"));
       expect(leaked).toEqual([]);
     } finally {
       fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });

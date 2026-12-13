@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { VERSION, engineBuildIdentity } from "@code-yeongyu/senpi";
-import { QUALIFIED_FILES, QUALIFIED_SCHEMA, readInstalledFingerprints } from "../src/gate";
+import { QUALIFIED_SCHEMA, readInstalledFingerprints } from "../src/gate";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
@@ -29,12 +29,13 @@ const DIST = path.join(REPO, "dist", "early-compaction.js");
 const OUT_DIR = path.join(REPO, "qa", "out");
 const REPORT_PATH = path.join(OUT_DIR, "isolated-report.json");
 const BROKEN_REPORT_PATH = path.join(OUT_DIR, "isolated-broken-report.json");
-const OMO_SOURCE = process.env.PIOMO_QA_OMO_SOURCE || "C:/Users/USER/.omo-stable-500/home/.omo/agent/extensions/omo-compaction-model.ts";
+const installedOmo = "C:/Users/USER/.omo-stable-500/home/.omo/agent/extensions/omo-compaction-model.ts";
+const OMO_SOURCE = process.env.PIOMO_QA_OMO_SOURCE || (fs.existsSync(installedOmo)
+  ? installedOmo : path.resolve(REPO, "../omo-compaction-model/src/omo-compaction-model.ts"));
 // The coordination mod source built for the coexistence arms; point it at the checkout that
 // supports the installed senpi (for example a port worktree before it is merged).
 const CM_ROOT = process.env.PIOMO_QA_CM_ROOT || "C:/Users/USER/orca/projects/piomo-agent-coordination-mod";
-const EVIDENCE_FILE =
-  "C:/Users/USER/orca/projects/기타 작업/.omo/evidence/overlay-early-compaction-mod/task-14-overlay-early-compaction-mod.json";
+const EVIDENCE_FILE = process.env.PIOMO_QA_EVIDENCE_FILE;
 
 type Json = Record<string, unknown>;
 
@@ -63,14 +64,11 @@ function ensureDist(): void {
   }
 }
 
+const fingerprints = readInstalledFingerprints();
+const identity = engineBuildIdentity().text;
+
 function qualifiedDocument(variant: "base" | "version" | "fingerprint"): Json {
-  const fingerprints = readInstalledFingerprints();
-  const identity =
-    typeof engineBuildIdentity === "function" ? engineBuildIdentity()?.text : undefined;
-  const entry = {
-    identity: typeof identity === "string" && identity.length > 0 ? identity : VERSION,
-    fingerprints: Object.fromEntries(QUALIFIED_FILES.map((file) => [file, fingerprints[file]])),
-  };
+  const entry = { identity, fingerprints };
   if (variant === "version") {
     return { schema: QUALIFIED_SCHEMA, versions: {} };
   }
@@ -80,7 +78,7 @@ function qualifiedDocument(variant: "base" | "version" | "fingerprint"): Json {
       versions: {
         [VERSION]: {
           ...entry,
-          fingerprints: { ...entry.fingerprints, "prompts.js": "0".repeat(64) },
+          fingerprints: { ...fingerprints, [Object.keys(fingerprints)[0]]: "0".repeat(64) },
         },
       },
     };
@@ -315,7 +313,6 @@ async function main(): Promise<void> {
     if (BROKEN) runBroken(root);
 
     const cmExtension = buildCmBundle(root);
-    const baseQualified = qualifiedDocument("base");
 
     const children: Record<string, ChildResult> = {};
     const run = (name: string, options: Parameters<typeof runWorker>[2]): ChildResult => {
@@ -551,6 +548,9 @@ async function main(): Promise<void> {
       generatedAt: new Date().toISOString(),
       startedAt,
       senpiVersion: VERSION,
+      identity,
+      fingerprints,
+      omoSource: OMO_SOURCE,
       dist: { path: "dist/early-compaction.js", sha256: distSha },
       scenarios: scenarioMap,
       arms: Object.fromEntries(
@@ -591,12 +591,12 @@ async function main(): Promise<void> {
 
     fs.rmSync(root, { recursive: true, force: true });
     cleanup.rootRemoved = !fs.existsSync(root);
-    cleanup.evidenceCopied = allPass;
+    cleanup.evidenceCopied = allPass && !!EVIDENCE_FILE;
 
     report.cleanup = cleanup;
     fs.writeFileSync(REPORT_PATH, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 
-    if (allPass) {
+    if (allPass && EVIDENCE_FILE) {
       try {
         fs.mkdirSync(path.dirname(EVIDENCE_FILE), { recursive: true });
         fs.copyFileSync(REPORT_PATH, EVIDENCE_FILE);

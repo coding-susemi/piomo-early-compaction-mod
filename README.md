@@ -14,8 +14,9 @@ session.
 
 ## Requirements
 
-- senpi `2026.10.19`, with the five builtin compaction files matching the
-  fingerprints recorded in `qualified.json`.
+- A senpi version recorded in `qualified.json`. For bundled `2026.12.11`
+  the gate checks the public entry, its runner chunk, the runtime manifest,
+  and both session worker files. Older entries use five loose builtin files.
 - `bun` for the build and the isolated QA harness.
 
 The extension runs only in interactive terminal (`tui`) sessions. Worker,
@@ -56,7 +57,7 @@ All commands take `--agent-dir <absolute path>`.
 | `off` | Move the extension to `<agent-dir>/early-compaction/parked/early-compaction.js`. |
 | `remove` | Delete the extension from either location and remove the state directory, keeping `metrics*.jsonl` unless `--purge-logs`. Prints a removal receipt; `--receipt-out <absolute path>` also writes it. |
 | `status` | Read-only: active/parked, built vs installed sha256, mode, qualified versions, residue, drift. Exit 0 when clean, 1 on drift or residue. |
-| `qualify` | Run `bun run qa:isolated`, then record the installed senpi `VERSION`, `engineBuildIdentity().text`, and the five builtin file fingerprints in `qualified.json`. With `--dry-run` it only prints what it would record. |
+| `qualify` | Build and run `bun run qa:isolated`, then record the tested senpi version, identity and artifact hashes in `qualified.json`. With `--dry-run` it only prints what it would record. |
 | `mode notes\|rewrite` | Atomically set `mode` in `<agent-dir>/early-compaction/config.json`. |
 | `report` | Read-only, numbers-only join of `metrics.jsonl` and senpi's compaction log: applies by route, tokens saved, threshold crossings, builtin compactions, and the next-usage cache-read ratio. |
 
@@ -195,7 +196,10 @@ No settings file is written at any point, so there is nothing else to undo.
 bun test
 bun run check
 bun run build
-bun run qa:isolated
+# Use a coordination checkout supporting the target senpi for the H arms.
+# Set PIOMO_QA_OMO_SOURCE if neither the installed extension nor the sibling
+# omo-compaction-model source is present.
+PIOMO_QA_CM_ROOT=/path/to/compatible/coordination-mod bun run qa:isolated
 bun run qa:replay
 ```
 

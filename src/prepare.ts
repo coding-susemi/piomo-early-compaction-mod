@@ -194,6 +194,38 @@ function isSpanMessageEntry(entry: SessionEntry): entry is SessionMessageEntry {
   return entry.type === "message" && entry.message.role !== "system";
 }
 
+// Public findCutPoint does not account for the original user message that
+// senpi pins across compactions. Charge it once, without splitting a newer
+// turn solely to make room for it (findCutPointWithPinnedBrief).
+function cutWithBrief(entries: SessionEntry[], projection: SessionProjection, budget: number) {
+  const cut = findCutPoint(entries, 0, entries.length, budget);
+  const holder = projection.entries.find(({ sourceEntry, messages }) =>
+    messages.some(message => message.role === "user") &&
+    ((sourceEntry.type === "compaction" && sourceEntry.firstUserMessage) ||
+      (sourceEntry.type === "message" && sourceEntry.message.role === "user")),
+  )?.sourceEntry;
+  const brief = holder?.type === "compaction" ? holder.firstUserMessage?.message :
+    holder?.type === "message" ? holder.message : undefined;
+  if (!brief) return cut;
+  const cost = estimateTokens(brief);
+  const index = entries.findIndex(entry => entry.id === holder?.id);
+  const inside = index >= cut.firstKeptEntryIndex;
+  if (inside && cost < budget) return cut;
+  const start = inside ? index + 1 : 0;
+  if (inside && !entries.slice(start).some(entry =>
+    isSpanMessageEntry(entry) && entry.message.role !== "toolResult" && entry.message.role !== "configurationUpdate",
+  )) return cut;
+  const charged = findCutPoint(entries, start, entries.length, Math.max(0, budget - cost));
+  const newest = entries.findLastIndex(entry => isSpanMessageEntry(entry) &&
+    ["user", "bashExecution", "custom", "branchSummary", "compactionSummary"].includes(entry.message.role));
+  if (!inside && cut.firstKeptEntryIndex >= newest) {
+    return charged.firstKeptEntryIndex > cut.firstKeptEntryIndex ? cut : charged;
+  }
+  return newest >= start && charged.firstKeptEntryIndex > newest
+    ? { firstKeptEntryIndex: newest, isSplitTurn: false }
+    : charged;
+}
+
 /**
  * Prepare the summarization source from the branch.
  *
@@ -212,7 +244,7 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
   const analysisEntries = buildAnalysisEntries(projection);
   if (analysisEntries.length === 0) return null;
 
-  const cut = findCutPoint(analysisEntries, 0, analysisEntries.length, keepRecentEff);
+  const cut = cutWithBrief(analysisEntries, projection, keepRecentEff);
   const firstKeptEntry = analysisEntries[cut.firstKeptEntryIndex];
   if (!firstKeptEntry) return null;
 
@@ -263,7 +295,10 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
     tokensBefore: estimateProjectedContextTokens(projection, branchEntries),
     firstSpanEntryId: spanEntryMessages[0].id,
     lastSpanEntryId: spanEntryMessages[spanEntryMessages.length - 1].id,
-    isSplitTurn: cut.isSplitTurn,
+    // The public helper checks turn start after walking back over metadata.
+    // The projected cut uses the first visible message after that gap.
+    isSplitTurn: cut.isSplitTurn && analysisEntries.slice(cut.firstKeptEntryIndex)
+      .find(isSpanMessageEntry)?.message.role === "assistant",
     keepRecentEff,
   };
 }

@@ -148,7 +148,7 @@ export interface JobContext extends GenerateContext {
     setStatus(key: string, text: string | undefined): void;
   };
   readonly sessionManager: {
-    getBranch(): readonly SessionEntry[];
+    getBranch(): readonly SessionEntry[] | Promise<readonly SessionEntry[]>;
     getSessionId(): string;
   };
   isIdle(): boolean;
@@ -246,7 +246,6 @@ interface JobRecord {
 }
 
 interface PendingStart {
-  token: number;
   handle: JobTimerHandle;
 }
 
@@ -429,6 +428,12 @@ export class JobController {
   #phase: JobPhase = "EMPTY";
   #job: JobRecord | undefined;
   #pendingStart: PendingStart | undefined;
+  #startRead: Promise<readonly SessionEntry[]> | undefined;
+  #applyRead: {
+    job: JobRecord;
+    result: Promise<readonly SessionEntry[]>;
+    revision: number;
+  } | undefined;
   #idleTimer: JobTimerHandle | undefined;
   #unsubscribeActivity: (() => void) | undefined;
   #lastYieldValue: LastYield | undefined;
@@ -448,6 +453,8 @@ export class JobController {
   #applyingJobId: string | undefined;
   #keepAliveEnabled = false;
   #lastCacheWarmEntryId: string | null = null;
+  #cacheRead: { observeAgain: boolean } | undefined;
+  #cacheCursorNeedsSeed = true;
   #jobSeq = 0;
   /**
    * Estimated tokens of the previous summary whose rewrite ran out of output
@@ -524,7 +531,7 @@ export class JobController {
   sessionShutdown(): void {
     if (this.#retired) return;
     this.#retired = true;
-    this.#token += 1;
+    this.#invalidateReads();
 
     this.#cancelPendingStart();
     if (this.#idleTimer !== undefined) {
@@ -597,10 +604,12 @@ export class JobController {
         void this.#cache
           .baselineLocal(model)
           .then(() => {
-            if (!this.#isLive(token)) return;
+            if (!this.#isLive(token) || !this.#branchContext(ctx)) return;
             this.#launchApply("agent_settled");
           })
-          .catch(() => this.#recordInternalError("local-baseline"));
+          .catch(() => {
+            if (this.#isLive(token) && this.#branchContext(ctx)) this.#recordInternalError("local-baseline");
+          });
       } else {
         this.#launchApply("agent_settled");
       }
@@ -773,7 +782,7 @@ export class JobController {
 
   #maybeStartJob(): void {
     if (!this.#active || this.#retired) return;
-    if (this.#phase !== "EMPTY" || this.#pendingStart !== undefined) return;
+    if (this.#phase !== "EMPTY" || this.#pendingStart || this.#startRead) return;
     const ctx = this.#ctx;
     if (!ctx) return;
 
@@ -809,107 +818,140 @@ export class JobController {
 
     const token = this.#token;
     const handle = this.#timers.setTimeout(() => {
-      if (this.#pendingStart?.handle === handle) this.#pendingStart = undefined;
-      if (!this.#isLive(token)) return;
+      if (!this.#isLive(token) || this.#pendingStart?.handle !== handle) return;
+      this.#pendingStart = undefined;
       this.#startJobNow();
     }, jitter);
-    this.#pendingStart = { token, handle };
+    this.#pendingStart = { handle };
   }
 
   #startJobNow(): void {
     if (!this.#active || this.#retired) return;
-    if (this.#phase !== "EMPTY" || this.#pendingStart !== undefined) return;
+    if (this.#phase !== "EMPTY" || this.#pendingStart || this.#startRead) return;
     const ctx = this.#ctx;
     if (!ctx) return;
 
     try {
-      if (ctx.isCompacting?.() === true) return;
-      const usage = this.#observeUsage();
-      if (!usage || usage.tokens === null || usage.window <= 0) return;
-
-      // The start was admitted before jitter; re-check after it without adding
-      // a second delay. Growth/spend can have moved while the timer waited.
-      const decision = shouldStartJob({
-        contextTokens: usage.tokens,
-        contextWindow: usage.window,
-        growthSincePreparedTokens: this.#growthSincePrepared(usage.tokens),
-        now: this.#now(),
-        sessionStartTimes: this.#startTimes,
-        cooldownUntil: this.#cooldownUntil,
-        consecutiveFailures: this.#consecutiveFailures,
-        lastFailureAt: this.#lastFailureAt,
-        random: () => 0,
-        config: this.#config.policy,
-      });
-      if (!decision.start) return;
-
+      const usage = this.#startUsage(ctx);
+      if (!usage) return;
       const branch = ctx.sessionManager.getBranch();
-      const settings = ctx.getCompactionSettings();
-      const thresholdRatio = computeEffectiveThreshold(usage.window, this.#lastYieldValue);
-      const source = this.#prepare({
-        branchEntries: branch,
-        contextWindow: usage.window,
-        thresholdRatio,
-        settings: {
-          keepRecentTokens: settings.keepRecentTokens,
-          reserveTokens: settings.reserveTokens,
-        },
-      });
-      if (!source) return;
-
-      const anchor = createWarmAnchorSnapshot(source.firstKeptEntryId, branch);
-      if (!anchor) return;
-      const cutIndex = branch.findIndex((entry) => entry.id === source.firstKeptEntryId);
-      if (cutIndex < 0) return;
-
-      const previousSummaryTokens = summaryTokens(source.previousSummary ?? "");
-      const chosenKind = nextJobKind({
-        hasCompactionEntry: source.previousSummary !== undefined,
-        mode: this.#config.mode,
-        summaryTokens: previousSummaryTokens,
-        notesBlocks: countNotesBlocks(source.previousSummary),
-        config: this.#config.policy,
-      });
-      const kind: JobKind =
-        rewritesPreviousSummary(chosenKind) &&
-        this.#rewriteHoldoffTokens !== null &&
-        previousSummaryTokens >= this.#rewriteHoldoffTokens
-          ? "notes"
-          : chosenKind;
-
-      const job: JobRecord = {
-        id: `ec-${this.#now().toString(36)}-${++this.#jobSeq}`,
-        kind,
-        startedAt: this.#now(),
-        source,
-        anchor,
-        fingerprint: fingerprint(source.previousSummary, branch.slice(0, cutIndex)),
-        branchTailId: branch[branch.length - 1]?.id ?? "",
-        controller: new AbortController(),
-      };
-
-      this.#job = job;
-      this.#phase = "GENERATING";
-      this.#lastPreparedTokens = source.tokensBefore;
-      this.#startTimes.push(this.#now());
-      this.#emit("job_start", {
-        jobId: job.id,
-        kind,
-        U: usage.tokens,
-        W: usage.window,
-      });
-      this.#safeSurface(() => this.#surface.setState({ phase: "generating" }));
+      if (!("then" in branch)) {
+        this.#startFromBranch(ctx, usage, branch);
+        return;
+      }
 
       const token = this.#token;
-      void this.#runGeneration(job, token).catch(() => {
-        // A throw after the generator settled must not leave the controller
-        // stuck in GENERATING with no one to clear it.
-        if (this.#isLive(token) && this.#job === job) this.#discard("stale");
-        this.#recordInternalError("generation");
+      this.#startRead = branch;
+      void branch.then((entries) => {
+        if (!this.#isLive(token) || this.#startRead !== branch) return;
+        this.#startRead = undefined;
+        const current = this.#branchContext(ctx);
+        if (!current || this.#phase !== "EMPTY") return;
+        const currentUsage = this.#startUsage(current);
+        if (currentUsage) this.#startFromBranch(current, currentUsage, entries);
+      }, () => {
+        if (!this.#isLive(token) || this.#startRead !== branch) return;
+        this.#startRead = undefined;
+        if (this.#branchContext(ctx)) this.#recordInternalError("job-start");
+      }).catch(() => {
+        if (this.#isLive(token) && this.#branchContext(ctx)) this.#recordInternalError("job-start");
       });
     } catch {
       this.#recordInternalError("job-start");
     }
+  }
+
+  #startUsage(ctx: JobContext): { tokens: number; window: number } | undefined {
+    if (ctx.isCompacting?.() === true) return undefined;
+    const usage = this.#observeUsage();
+    if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
+
+    // Re-check admission after jitter or an asynchronous read without adding
+    // a second delay. Usage, growth and spend can move while waiting.
+    const decision = shouldStartJob({
+      contextTokens: usage.tokens,
+      contextWindow: usage.window,
+      growthSincePreparedTokens: this.#growthSincePrepared(usage.tokens),
+      now: this.#now(),
+      sessionStartTimes: this.#startTimes,
+      cooldownUntil: this.#cooldownUntil,
+      consecutiveFailures: this.#consecutiveFailures,
+      lastFailureAt: this.#lastFailureAt,
+      random: () => 0,
+      config: this.#config.policy,
+    });
+    return decision.start ? { tokens: usage.tokens, window: usage.window } : undefined;
+  }
+
+  #startFromBranch(
+    ctx: JobContext,
+    usage: { tokens: number; window: number },
+    branch: readonly SessionEntry[],
+  ): void {
+    const settings = ctx.getCompactionSettings();
+    const thresholdRatio = computeEffectiveThreshold(usage.window, this.#lastYieldValue);
+    const source = this.#prepare({
+      branchEntries: branch,
+      contextWindow: usage.window,
+      thresholdRatio,
+      settings: {
+        keepRecentTokens: settings.keepRecentTokens,
+        reserveTokens: settings.reserveTokens,
+      },
+    });
+    if (!source) return;
+
+    const anchor = createWarmAnchorSnapshot(source.firstKeptEntryId, branch);
+    if (!anchor) return;
+    const cutIndex = branch.findIndex((entry) => entry.id === source.firstKeptEntryId);
+    if (cutIndex < 0) return;
+
+    const previousSummaryTokens = summaryTokens(source.previousSummary ?? "");
+    const chosenKind = nextJobKind({
+      hasCompactionEntry: source.previousSummary !== undefined,
+      mode: this.#config.mode,
+      summaryTokens: previousSummaryTokens,
+      notesBlocks: countNotesBlocks(source.previousSummary),
+      config: this.#config.policy,
+    });
+    const kind: JobKind =
+      rewritesPreviousSummary(chosenKind) &&
+      this.#rewriteHoldoffTokens !== null &&
+      previousSummaryTokens >= this.#rewriteHoldoffTokens
+        ? "notes"
+        : chosenKind;
+
+    const job: JobRecord = {
+      id: `ec-${this.#now().toString(36)}-${++this.#jobSeq}`,
+      kind,
+      startedAt: this.#now(),
+      source,
+      anchor,
+      fingerprint: fingerprint(source.previousSummary, branch.slice(0, cutIndex)),
+      branchTailId: branch[branch.length - 1]?.id ?? "",
+      controller: new AbortController(),
+    };
+
+    this.#job = job;
+    this.#phase = "GENERATING";
+    this.#lastPreparedTokens = source.tokensBefore;
+    this.#startTimes.push(this.#now());
+    this.#emit("job_start", {
+      jobId: job.id,
+      kind,
+      U: usage.tokens,
+      W: usage.window,
+    });
+    this.#safeSurface(() => this.#surface.setState({ phase: "generating" }));
+
+    const token = this.#token;
+    void this.#runGeneration(job, token).catch(() => {
+      // A throw after the generator settled must not leave the controller
+      // stuck in GENERATING with no one to clear it.
+      if (!this.#isLive(token) || this.#job !== job) return;
+      this.#discard("stale");
+      this.#recordInternalError("generation");
+    });
   }
 
   #growthSincePrepared(usedTokens: number): number {
@@ -944,7 +986,21 @@ export class JobController {
     const ms = Math.max(0, this.#now() - job.startedAt);
 
     if (outcome.status === "ok") {
-      const mutation = this.#mutationReason(job);
+      const ctx = this.#ctx;
+      if (!ctx) return;
+      let branch: readonly SessionEntry[];
+      try {
+        const read = ctx.sessionManager.getBranch();
+        branch = "then" in read ? await read : read;
+      } catch {
+        if (this.#isLive(token) && this.#job === job && this.#branchContext(ctx)) {
+          this.#discard("stale");
+          this.#recordInternalError("generation");
+        }
+        return;
+      }
+      if (!this.#isLive(token) || this.#job !== job || !this.#branchContext(ctx)) return;
+      const mutation = this.#mutationReason(job, branch);
       if (mutation !== undefined) {
         this.#discard(mutation);
         return;
@@ -1061,7 +1117,8 @@ export class JobController {
     this.#safeSurface(() => this.#surface.setState({ phase: "retrying" }));
 
     void this.#runGeneration(job, token).catch(() => {
-      if (this.#isLive(token) && this.#job === job) this.#discard("stale");
+      if (!this.#isLive(token) || this.#job !== job) return;
+      this.#discard("stale");
       this.#recordInternalError("generation");
     });
     return true;
@@ -1086,79 +1143,132 @@ export class JobController {
     if (!job?.result || !ctx) return undefined;
 
     try {
-      const branch = ctx.sessionManager.getBranch();
-      const mutation = this.#mutationReason(job, branch);
-      if (mutation !== undefined) {
-        this.#discard(mutation);
-        return undefined;
-      }
-
-      const usage = this.#observeUsage();
-      if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
-
-      const appended = Math.max(0, usage.tokens - job.source.tokensBefore);
-      const allowance = Math.max(
-        job.source.keepRecentEff,
-        this.#config.policy.staleWindowRatio * usage.window,
-      );
-      if (appended > allowance) {
-        this.#discard("stale");
-        return undefined;
-      }
-
-      let cacheState: CacheState = "unknown";
-      try {
-        cacheState = this.#cache.state(ctx.model, {
-          keepAliveEnabled: this.#keepAliveEnabled,
+      const token = this.#token;
+      const currentContext = () =>
+        this.#isLive(token) && this.#job === job && this.#phase === "READY"
+          ? this.#branchContext(ctx)
+          : undefined;
+      let pending = this.#applyRead;
+      if (!pending || pending.job !== job) {
+        const branch = ctx.sessionManager.getBranch();
+        if (!("then" in branch)) {
+          return this.#applyFromBranch(job, ctx, site, tokensOfPrompt, branch);
+        }
+        let revision: number;
+        try {
+          revision = ctx.getMessageRevision();
+        } catch (error) {
+          void branch.catch(() => undefined);
+          throw error;
+        }
+        pending = { job, result: branch, revision };
+        this.#applyRead = pending;
+        const read = pending;
+        const clear = () => {
+          if (this.#applyRead === read) this.#applyRead = undefined;
+        };
+        void branch.then(clear, () => {
+          clear();
+          if (currentContext()) this.#recordInternalError(`apply-${site}`);
         });
-      } catch {
-        cacheState = "unknown";
       }
 
-      const route = applyDecision({
-        contextTokens: usage.tokens,
-        contextWindow: usage.window,
-        promptTokens: site === "input" ? tokensOfPrompt : 0,
-        lastYield: this.#lastYieldValue,
-        jobReady: true,
-        tokensAppendedAfterCut: appended,
-        effectiveKeepRecentTokens: job.source.keepRecentEff,
-        anchorValid: true,
-        fingerprintValid: true,
-        estimatedTokensAfter:
-          job.result.estimatedTokensAfter ??
-          Math.max(0, job.result.tokensBefore - summaryTokens(job.result.summary)),
-        idle: ctx.isIdle(),
-        hasPendingMessages: ctx.hasPendingMessages(),
-        compacting: ctx.isCompacting?.() === true,
-        site,
-        now: this.#now(),
-        permission: {
-          lastPromptAt: this.#lastPromptAt,
-          lastAgentSettledAt: this.#lastAgentSettledAt,
-          lastDraftAt: this.#lastDraftAt,
-        },
-        todoRestorePending: site === "timer" ? todoRestorePending(branch) : false,
-        cache: cacheState,
-        runEnd: this.#runEnd,
-        lastAssistantStopReason: this.#lastAssistantStopReason,
-        growthSinceAppliedTokens:
-          this.#lastAppliedTokens === null
-            ? usage.tokens
-            : Math.max(0, usage.tokens - this.#lastAppliedTokens),
-        config: this.#config.policy,
-      });
-
-      if (route === "none") return undefined;
-      // The plan admits boundary applies only at agent_settled; the idle timer
-      // is cold or threshold only.
-      if (site === "timer" && route === "boundary") return undefined;
-
-      return this.#performApply(job, route, site);
+      // Sites can share the branch, but evaluate their own policy. The first
+      // eligible site enters APPLYING before another continuation can apply.
+      const { result, revision } = pending;
+      return result.then((entries) => {
+        const current = currentContext();
+        if (!current) return;
+        try {
+          // Do not pair a snapshot read before a mutation with a newer revision.
+          if (current.getMessageRevision() !== revision) return;
+          return this.#applyFromBranch(job, current, site, tokensOfPrompt, entries);
+        } catch {
+          if (currentContext()) this.#recordInternalError(`apply-${site}`);
+        }
+      }, () => undefined);
     } catch {
       this.#recordInternalError(`apply-${site}`);
       return undefined;
     }
+  }
+
+  #applyFromBranch(
+    job: JobRecord,
+    ctx: JobContext,
+    site: ApplySite,
+    tokensOfPrompt: number,
+    branch: readonly SessionEntry[],
+  ): Promise<void> | undefined {
+    if (!job.result) return undefined;
+    const mutation = this.#mutationReason(job, branch);
+    if (mutation !== undefined) {
+      this.#discard(mutation);
+      return undefined;
+    }
+
+    const usage = this.#observeUsage();
+    if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
+
+    const appended = Math.max(0, usage.tokens - job.source.tokensBefore);
+    const allowance = Math.max(
+      job.source.keepRecentEff,
+      this.#config.policy.staleWindowRatio * usage.window,
+    );
+    if (appended > allowance) {
+      this.#discard("stale");
+      return undefined;
+    }
+
+    let cacheState: CacheState = "unknown";
+    try {
+      cacheState = this.#cache.state(ctx.model, {
+        keepAliveEnabled: this.#keepAliveEnabled,
+      });
+    } catch {
+      cacheState = "unknown";
+    }
+
+    const route = applyDecision({
+      contextTokens: usage.tokens,
+      contextWindow: usage.window,
+      promptTokens: site === "input" ? tokensOfPrompt : 0,
+      lastYield: this.#lastYieldValue,
+      jobReady: true,
+      tokensAppendedAfterCut: appended,
+      effectiveKeepRecentTokens: job.source.keepRecentEff,
+      anchorValid: true,
+      fingerprintValid: true,
+      estimatedTokensAfter:
+        job.result.estimatedTokensAfter ??
+        Math.max(0, job.result.tokensBefore - summaryTokens(job.result.summary)),
+      idle: ctx.isIdle(),
+      hasPendingMessages: ctx.hasPendingMessages(),
+      compacting: ctx.isCompacting?.() === true,
+      site,
+      now: this.#now(),
+      permission: {
+        lastPromptAt: this.#lastPromptAt,
+        lastAgentSettledAt: this.#lastAgentSettledAt,
+        lastDraftAt: this.#lastDraftAt,
+      },
+      todoRestorePending: site === "timer" ? todoRestorePending(branch) : false,
+      cache: cacheState,
+      runEnd: this.#runEnd,
+      lastAssistantStopReason: this.#lastAssistantStopReason,
+      growthSinceAppliedTokens:
+        this.#lastAppliedTokens === null
+          ? usage.tokens
+          : Math.max(0, usage.tokens - this.#lastAppliedTokens),
+      config: this.#config.policy,
+    });
+
+    if (route === "none") return undefined;
+    // The plan admits boundary applies only at agent_settled; the idle timer
+    // is cold or threshold only.
+    if (site === "timer" && route === "boundary") return undefined;
+
+    return this.#performApply(job, route, site);
   }
 
   async #performApply(
@@ -1203,6 +1313,7 @@ export class JobController {
       });
     } catch {
       if (this.#applyingJobId === job.id) this.#applyingJobId = undefined;
+      if (this.#retired || this.#job !== job || this.#phase !== "APPLYING") return;
       this.#emitApply(job, route, site, "rejected");
       this.#discard("apply-rejected");
       return;
@@ -1275,10 +1386,7 @@ export class JobController {
   // Discard / staleness
   // -------------------------------------------------------------------------
 
-  #mutationReason(job: JobRecord, branch?: readonly SessionEntry[]): DiscardReason | undefined {
-    const entries = branch ?? this.#ctx?.sessionManager.getBranch();
-    if (!entries) return "stale";
-
+  #mutationReason(job: JobRecord, entries: readonly SessionEntry[]): DiscardReason | undefined {
     const tailIndex = entries.findIndex((entry) => entry.id === job.branchTailId);
     if (tailIndex < 0) return "stale";
 
@@ -1299,6 +1407,7 @@ export class JobController {
 
   #discard(reason: DiscardReason, options: { accountFailure?: boolean } = {}): void {
     const job = this.#job;
+    this.#invalidateReads();
     this.#cancelPendingStart();
     if (!job) {
       this.#surfaceIdle();
@@ -1418,44 +1527,59 @@ export class JobController {
   }
 
   #seedCacheWarmCursor(): void {
-    const ctx = this.#ctx;
-    if (!ctx) return;
-    try {
-      const branch = ctx.sessionManager.getBranch();
-      this.#lastCacheWarmEntryId = null;
-      for (let index = branch.length - 1; index >= 0; index--) {
-        const entry = branch[index];
-        if (
-          entry.type === "custom" &&
-          entry.customType === GOAL_CACHE_WARMUP_ENTRY_TYPE
-        ) {
-          this.#lastCacheWarmEntryId = entry.id;
-          break;
-        }
-      }
-    } catch {
-      this.#lastCacheWarmEntryId = null;
-    }
+    this.#cacheCursorNeedsSeed = true;
+    this.#lastCacheWarmEntryId = null;
+    this.#observeNewCacheWarmEntries();
   }
 
   #observeNewCacheWarmEntries(): void {
     const ctx = this.#ctx;
     if (!ctx) return;
-    let branch: readonly SessionEntry[];
-    try {
-      branch = ctx.sessionManager.getBranch();
-    } catch {
+    if (this.#cacheRead) {
+      this.#cacheRead.observeAgain = true;
       return;
     }
 
-    let cursor = -1;
-    if (this.#lastCacheWarmEntryId !== null) {
-      cursor = branch.findIndex((entry) => entry.id === this.#lastCacheWarmEntryId);
-      if (cursor < 0) {
-        // The branch was rewritten; do not replay old warm entries as new.
-        this.#seedCacheWarmCursor();
+    try {
+      const branch = ctx.sessionManager.getBranch();
+      if (!("then" in branch)) {
+        this.#observeCacheBranch(branch);
         return;
       }
+      // Serialize cursor updates and coalesce any events during the read into
+      // one rescan. A late snapshot cannot overwrite a newer cursor.
+      const read = { observeAgain: false };
+      this.#cacheRead = read;
+      const finish = (entries?: readonly SessionEntry[]) => {
+        if (this.#cacheRead !== read) return;
+        this.#cacheRead = undefined;
+        if (!this.#branchContext(ctx)) return;
+        if (entries) this.#observeCacheBranch(entries);
+        if (read.observeAgain) this.#observeNewCacheWarmEntries();
+      };
+      void branch.then(finish, () => finish()).catch(() => undefined);
+    } catch {
+      return;
+    }
+  }
+
+  #observeCacheBranch(branch: readonly SessionEntry[]): void {
+    const cursor = this.#lastCacheWarmEntryId === null
+      ? -1
+      : branch.findIndex((entry) => entry.id === this.#lastCacheWarmEntryId);
+    if (this.#cacheCursorNeedsSeed || (this.#lastCacheWarmEntryId !== null && cursor < 0)) {
+      // Seed from the same snapshot on startup or rewrite, without replaying
+      // historical cache events or fetching another, possibly different branch.
+      this.#cacheCursorNeedsSeed = false;
+      this.#lastCacheWarmEntryId = null;
+      for (let index = branch.length - 1; index >= 0; index--) {
+        const entry = branch[index];
+        if (entry.type === "custom" && entry.customType === GOAL_CACHE_WARMUP_ENTRY_TYPE) {
+          this.#lastCacheWarmEntryId = entry.id;
+          break;
+        }
+      }
+      return;
     }
 
     for (let index = cursor + 1; index < branch.length; index++) {
@@ -1490,7 +1614,9 @@ export class JobController {
     const token = this.#token;
     if (!this.#isLive(token)) return;
     if (this.#phase === "APPLYING") return;
-    void this.#runIdleTimer(token).catch(() => this.#recordInternalError("timer"));
+    void this.#runIdleTimer(token).catch(() => {
+      if (this.#isLive(token)) this.#recordInternalError("timer");
+    });
   }
 
   async #runIdleTimer(token: number): Promise<void> {
@@ -1505,14 +1631,25 @@ export class JobController {
       const model = ctx.model;
       if (isLocalBaseUrl(model?.baseUrl) && model) {
         await this.#cache.probeLocal(model);
-        if (!this.#isLive(token)) return;
+        if (!this.#isLive(token) || !this.#branchContext(ctx)) return;
       }
 
       const pending = this.#attemptApply("timer", 0);
       if (pending !== undefined) await pending;
     } catch {
-      this.#recordInternalError("timer");
+      if (this.#isLive(token)) this.#recordInternalError("timer");
     }
+  }
+
+  #branchContext(ctx: JobContext): JobContext | undefined {
+    return this.#ctx?.sessionManager === ctx.sessionManager ? this.#ctx : undefined;
+  }
+
+  #invalidateReads(): void {
+    this.#token += 1;
+    this.#startRead = undefined;
+    this.#applyRead = undefined;
+    this.#cacheRead = undefined;
   }
 
   #isLive(token: number): boolean {

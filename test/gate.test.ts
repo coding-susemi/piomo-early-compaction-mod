@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { VERSION, getPackageDir } from "@code-yeongyu/senpi";
 import {
   EARLY_COMPACTION_ENV,
-  QUALIFIED_FILES,
   capabilityWarning,
   createRealSessionGate,
   createSessionGate,
@@ -17,7 +16,6 @@ import {
   parseQualifiedSnapshot,
   probeCapabilities,
   qualifiedFilePath,
-  qualifiedFilesDirectory,
   readInstalledFingerprints,
   readQualifiedSnapshot,
   unqualifiedWarning,
@@ -40,7 +38,7 @@ const FIXED_HASHES: Record<QualifiedFile, string> = {
 
 function snapshotFor(
   version: string,
-  fingerprints: Readonly<Partial<Record<QualifiedFile, string>>>,
+  fingerprints: GateDeps["installedFingerprints"],
   identity = `${TEST_VERSION}+1700000000.abcdef0`,
 ): unknown {
   return {
@@ -93,7 +91,7 @@ afterEach(() => {
 function writeQualified(
   agentDir: string,
   version: string,
-  fingerprints: Readonly<Partial<Record<QualifiedFile, string>>>,
+  fingerprints: GateDeps["installedFingerprints"],
 ): void {
   mkdirSync(join(agentDir, "early-compaction"), { recursive: true });
   writeFileSync(
@@ -107,15 +105,19 @@ function writeQualified(
 }
 
 /** Independently hash the installed builtin files, without the module helper. */
-function realFingerprints(): Record<QualifiedFile, string> {
-  const directory = qualifiedFilesDirectory(getPackageDir());
-  const fingerprints = {} as Record<QualifiedFile, string>;
-  for (const file of QUALIFIED_FILES) {
-    fingerprints[file] = createHash("sha256")
-      .update(readFileSync(join(directory, file)))
-      .digest("hex");
-  }
-  return fingerprints;
+function realFingerprints() {
+  const directory = join(getPackageDir(), "dist", "bundle");
+  const hash = (file: string) => createHash("sha256").update(readFileSync(join(directory, file))).digest("hex");
+  const index = readFileSync(join(directory, "index.js"), "utf8");
+  const runner = index.split("ExtensionRunner")[1]?.match(/\.\/chunks\/[^"']+\.js/)?.[0];
+  if (!runner) throw new Error("missing bundled runner import");
+  return {
+    "index.js": hash("index.js"),
+    runnerChunk: hash(runner),
+    "runtime-manifest.json": hash("runtime-manifest.json"),
+    "session-worker.js": hash("session-worker.js"),
+    "chunks/session-worker.js": hash("chunks/session-worker.js"),
+  };
 }
 
 /** Fake live context with every capability present. */
@@ -487,6 +489,30 @@ describe("gate: warning once per session", () => {
 });
 
 describe("gate: real adapter", () => {
+  test("a changed runner or missing worker fails closed even with matching loose files", () => {
+    const root = tempDir("gate-bundle-");
+    const bundle = join(root, "dist", "bundle");
+    mkdirSync(join(bundle, "chunks"), { recursive: true });
+    writeFileSync(join(bundle, "index.js"), 'import{ExtensionRunner}from"./chunks/chunk-ABC.js";');
+    const runner = join(bundle, "chunks", "chunk-ABC.js");
+    const worker = join(bundle, "chunks", "session-worker.js");
+    writeFileSync(runner, "original");
+    writeFileSync(worker, "worker");
+    writeFileSync(join(bundle, "session-worker.js"), "bootstrap");
+    writeFileSync(join(bundle, "runtime-manifest.json"), "{}");
+    const loose = join(root, "dist", "core", "extensions", "builtin", "compaction");
+    mkdirSync(loose, { recursive: true });
+    for (const key of Object.keys(FIXED_HASHES)) writeFileSync(join(loose, key), "original");
+    const snapshot = snapshotFor(VERSION, readInstalledFingerprints(root));
+    const matches = () => isQualified(snapshot, VERSION, readInstalledFingerprints(root));
+    expect(matches()).toBe(true);
+    writeFileSync(runner, "changed");
+    expect(matches()).toBe(false);
+    writeFileSync(runner, "original");
+    rmSync(worker);
+    expect(matches()).toBe(false);
+  });
+
   test("installed fingerprints match independently computed sha256 values", () => {
     expect(readInstalledFingerprints()).toEqual(realFingerprints());
   });

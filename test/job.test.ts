@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@code-yeongyu/senpi";
-import type { CacheRequestLike } from "../src/cache-state";
+import { GOAL_CACHE_WARMUP_ENTRY_TYPE, type CacheRequestLike } from "../src/cache-state";
 import {
   createEarlyCompactionExtension,
   type EarlyCompactionHandle,
@@ -223,11 +223,12 @@ class FakeContext {
   readonly sessionManager = {
     getBranch: () => {
       if (this.branchError) throw new Error("branch unavailable");
-      return this.branch;
+      return this.readBranch?.() ?? this.branch;
     },
     getSessionId: () => "session-1",
   };
   branchError = false;
+  readBranch?: () => Promise<SessionEntry[]>;
   readonly agentDir = "C:/tmp/early-compaction-job-test";
   readonly hasUI = true;
   readonly mode = "tui";
@@ -627,6 +628,16 @@ function generatedKinds(h: Harness): string[] {
   return h.generateCalls.map((call) => call.kind);
 }
 
+function deferredBranch() {
+  let resolve!: (entries: SessionEntry[]) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<SessionEntry[]>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time contract: the real ExtensionContext fits the handlers' type.
 // ---------------------------------------------------------------------------
@@ -639,6 +650,174 @@ function acceptsRealExtensionContext(ctx: ExtensionContext): void {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("async session branches", () => {
+  test("overlapping turn ends start and validate exactly one generation", async () => {
+    const generation = deferredGenerate();
+    const h = await makeHarness({ generate: generation.fn });
+    const start = deferredBranch();
+    h.ctx.readBranch = () => start.promise;
+
+    for (let i = 0; i < 2; i++) {
+      expect(h.pi.callHandler("turn_end", { type: "turn_end" }, h.ctx)).toBeUndefined();
+    }
+    expect(h.prepareCalls).toHaveLength(0);
+    expect(h.generateCalls).toHaveLength(0);
+    start.resolve(h.ctx.branch);
+    await flush();
+    expect(h.generateCalls).toHaveLength(1);
+
+    const validation = deferredBranch();
+    h.ctx.readBranch = () => validation.promise;
+    generation.resolve(okOutcome());
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("GENERATING");
+    validation.resolve(h.ctx.branch);
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("READY");
+    expect(h.metrics.find("job_end").map(({ fields }) => fields.reason)).toEqual(["ok"]);
+  });
+
+  test("an invalidated start cannot clear or replace a new start, on resolve or reject", async () => {
+    for (const reject of [false, true]) {
+      const h = await makeHarness();
+      const old = deferredBranch();
+      const replacement = deferredBranch();
+      h.ctx.readBranch = () => old.promise;
+      h.pi.callHandler("turn_end", { type: "turn_end" }, h.ctx);
+      h.ctx.readBranch = () => replacement.promise;
+      h.pi.callHandler("session_tree", { type: "session_tree" }, h.ctx);
+      h.pi.callHandler("turn_end", { type: "turn_end" }, h.ctx);
+
+      if (reject) old.reject(new Error("old branch was closed"));
+      else old.resolve(h.ctx.branch);
+      await flush();
+      expect(h.prepareCalls).toHaveLength(0);
+      expect(h.metrics.find("job_end")).toHaveLength(0);
+      replacement.resolve(h.ctx.branch);
+      await flush();
+      expect(h.handle.getSession()?.phase).toBe("READY");
+      expect(h.generateCalls).toHaveLength(1);
+    }
+  });
+
+  test("a rejected validation is stale, but a provider failure does not read validation", async () => {
+    for (const status of ["ok", "failed"] as const) {
+      const generation = deferredGenerate();
+      const h = await makeHarness({ generate: generation.fn });
+      h.ctx.readBranch = async () => h.ctx.branch;
+      h.pi.callHandler("turn_end", { type: "turn_end" }, h.ctx);
+      await flush();
+      expect(h.handle.getSession()?.phase).toBe("GENERATING");
+
+      let reads = 0;
+      h.ctx.readBranch = async () => {
+        reads++;
+        throw new Error("branch unavailable");
+      };
+      generation.resolve(status === "ok" ? okOutcome() : { status, reason: "rate-limited" });
+      await flush();
+      expect(h.handle.getSession()?.phase).toBe("EMPTY");
+      expect(h.handle.getSession()?.cooldownUntil).toBe(BASE_NOW + 60_000);
+      expect(reads).toBe(status === "ok" ? 1 : 0);
+      if (status === "ok") expect(lastDiscard(h)?.reason).toBe("stale");
+      else expect(h.metrics.find("job_end").map(({ fields }) => fields.reason)).toEqual(["rate-limited"]);
+    }
+  });
+
+  test("a late validation cannot publish or reclassify an invalidated generation", async () => {
+    for (const reject of [false, true]) {
+      const generation = deferredGenerate();
+      const h = await makeHarness({ generate: generation.fn });
+      h.pi.callHandler("turn_end", { type: "turn_end" }, h.ctx);
+      const validation = deferredBranch();
+      h.ctx.readBranch = () => validation.promise;
+      generation.resolve(okOutcome());
+      await flush();
+      h.pi.callHandler("session_before_compact", { type: "session_before_compact" }, h.ctx);
+
+      if (reject) validation.reject(new Error("validation branch closed"));
+      else validation.resolve(h.ctx.branch);
+      await flush();
+      expect(h.handle.getSession()?.phase).toBe("EMPTY");
+      expect(h.handle.getSession()?.consecutiveFailures).toBe(1);
+      expect(h.metrics.find("job_end").map(({ fields }) => fields.outcome)).toEqual(["aborted"]);
+    }
+  });
+
+  test("overlapping apply sites call the host once and an invalidated read never applies", async () => {
+    for (const invalidate of [false, true]) {
+      const h = await makeHarness();
+      await startReady(h);
+      h.cache.stateValue = "cold";
+      h.ctx.revision = 42;
+      h.ctx.applyDeferred = true;
+      const branch = deferredBranch();
+      h.ctx.readBranch = () => branch.promise;
+
+      expect(h.pi.callHandler("agent_settled", { type: "agent_settled" }, h.ctx)).toBeUndefined();
+      h.timers.runIntervals();
+      expect(h.ctx.applyCalls).toHaveLength(0);
+      if (invalidate) {
+        h.pi.callHandler("model_select", { type: "model_select" }, h.ctx);
+      }
+      branch.resolve(h.ctx.branch);
+      await flush();
+
+      expect(h.ctx.applyCalls).toHaveLength(invalidate ? 0 : 1);
+      if (!invalidate) {
+        expect(h.ctx.applyCalls[0].options.expectedRevision).toBe(42);
+        expect(h.handle.getSession()?.phase).toBe("APPLYING");
+        h.ctx.resolveApply();
+        await flush();
+        expect(lastApply(h)?.result).toBe("ok");
+      }
+    }
+  });
+
+  test("a branch read crossing a revision change is not applied with the newer revision", async () => {
+    const h = await makeHarness();
+    await startReady(h);
+    h.cache.stateValue = "cold";
+    const branch = deferredBranch();
+    h.ctx.readBranch = () => branch.promise;
+    h.pi.callHandler("agent_settled", { type: "agent_settled" }, h.ctx);
+    h.ctx.revision = 2;
+    branch.resolve(h.ctx.branch);
+    await flush();
+    expect(h.ctx.applyCalls).toHaveLength(0);
+    expect(h.handle.getSession()?.phase).toBe("READY");
+
+    h.ctx.readBranch = async () => h.ctx.branch;
+    await settle(h);
+    expect(h.ctx.applyCalls).toHaveLength(1);
+    expect(h.ctx.applyCalls[0].options.expectedRevision).toBe(2);
+  });
+
+  test("late cache observations cannot replay warm entries across a tree reset", async () => {
+    const h = await makeHarness();
+    const old = deferredBranch();
+    const warmEntry = {
+      type: "custom", customType: GOAL_CACHE_WARMUP_ENTRY_TYPE, id: "warm-1",
+      parentId: "a2", timestamp: TIMESTAMP, data: {},
+    } as SessionEntry;
+    h.ctx.readBranch = () => old.promise;
+    h.pi.callHandler("agent_end", { type: "agent_end" }, h.ctx);
+    h.ctx.readBranch = async () => h.ctx.branch;
+    h.pi.callHandler("session_tree", { type: "session_tree" }, h.ctx);
+    await flush();
+    old.resolve([...h.ctx.branch, warmEntry]);
+    await flush();
+    expect(h.cache.calls.filter((call) => call === "goal")).toHaveLength(0);
+
+    h.ctx.branch = [...h.ctx.branch, warmEntry];
+    h.pi.callHandler("agent_end", { type: "agent_end" }, h.ctx);
+    await flush();
+    h.pi.callHandler("agent_end", { type: "agent_end" }, h.ctx);
+    await flush();
+    expect(h.cache.calls.filter((call) => call === "goal")).toHaveLength(1);
+  });
+});
 
 describe("load and session wiring", () => {
   test("installOverride runs before handlers; an active session opens the surface, metrics, timer and activity", async () => {

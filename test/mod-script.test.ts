@@ -14,6 +14,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { VERSION } from "@code-yeongyu/senpi";
+import { isQualified, readInstalledFingerprints } from "../src/gate";
 
 const REPO = join(import.meta.dir, "..");
 const SCRIPT = join(REPO, "scripts", "mod.mjs");
@@ -369,15 +371,16 @@ test("qualify records the version, identity and five fingerprints", () => {
   expect(document.schema).toBe(1);
   const versions = Object.keys(document.versions);
   expect(versions.length).toBe(1);
-  const entry = document.versions[versions[0]];
+  expect(isQualified(document, VERSION, readInstalledFingerprints())).toBe(true);
+  const entry = document.versions[VERSION];
   expect(typeof entry.identity).toBe("string");
   expect(entry.identity.length).toBeGreaterThan(0);
   expect(Object.keys(entry.fingerprints).sort()).toEqual([
-    "idle.js",
-    "policy.js",
-    "prompts.js",
-    "speculative.js",
-    "task-intent.js",
+    "chunks/session-worker.js",
+    "index.js",
+    "runnerChunk",
+    "runtime-manifest.json",
+    "session-worker.js",
   ]);
   for (const fingerprint of Object.values(entry.fingerprints)) {
     expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);

@@ -166,6 +166,8 @@ export interface GenerateAuth {
   ok: boolean;
   apiKey?: string;
   headers?: ProviderHeaders;
+  baseUrl?: string;
+  extraBody?: Record<string, unknown>;
   error?: string;
 }
 
@@ -173,6 +175,7 @@ export interface GenerateAuth {
 export interface GenerateCompleteOptions {
   apiKey?: string;
   headers?: ProviderHeaders;
+  extraBody?: Record<string, unknown>;
   maxTokens?: number;
   signal?: AbortSignal;
   /**
@@ -186,7 +189,7 @@ export interface GenerateCompleteOptions {
 /** The model registry surface this module needs. */
 export interface GenerateModelRegistry {
   find(provider: string, modelId: string): Model<Api> | undefined;
-  getApiKeyAndHeaders(model: Model<Api>): Promise<GenerateAuth>;
+  getApiKeyAndHeaders(model: Model<Api>, options?: { sessionId?: string }): Promise<GenerateAuth>;
   complete(
     model: Model<Api>,
     context: Context,
@@ -208,7 +211,7 @@ export interface GenerateContext {
   getCompactionModel?(): Model<Api> | undefined;
   modelRegistry: GenerateModelRegistry;
   sessionManager?:
-    | { getBranch(): readonly unknown[]; getSessionId?(): string | undefined }
+    | { getBranch(): readonly unknown[] | Promise<readonly unknown[]>; getSessionId?(): string | undefined }
     | undefined;
 }
 
@@ -249,9 +252,15 @@ export type GenerateFailureReason =
  * Coarse class of a provider error message, so the metrics line says more than
  * "failed". Only the class is kept, never the message text.
  */
-export function classifyProviderError(message: string | undefined): GenerateFailureReason {
+export function classifyProviderError(error: unknown): GenerateFailureReason {
+  if (error && typeof error === "object" && "status" in error && typeof error.status === "number") {
+    if (error.status === 429) return "rate-limited";
+    if (error.status >= 500 && error.status < 600) return "unavailable";
+    if (error.status >= 400 && error.status < 500) return "rejected";
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
   if (!message) return "error";
-  if (/\b429\b|rate.?limit|usage limit|quota/i.test(message)) return "rate-limited";
+  if (/\b429\b|rate.?limit|usage.?limit|quota/i.test(message)) return "rate-limited";
   if (/\b5\d\d\b|overloaded|connection error|timed out|econn|fetch failed/i.test(message)) {
     return "unavailable";
   }
@@ -472,13 +481,15 @@ export async function generateCompaction(
     ? mergeVerbatimManifests(priorManifest, rawSpanManifest)
     : undefined;
 
-  const branchEntries =
-    input.inheritedTaskIntent !== undefined
-      ? undefined
-      : ctx.sessionManager?.getBranch();
-  const inheritedTaskIntent =
-    input.inheritedTaskIntent ??
-    (branchEntries ? resolveInheritedTaskIntent(branchEntries) : undefined);
+  let inheritedTaskIntent = input.inheritedTaskIntent;
+  if (inheritedTaskIntent === undefined && ctx.sessionManager) {
+    try {
+      inheritedTaskIntent = resolveInheritedTaskIntent(await ctx.sessionManager.getBranch());
+    } catch {
+      return input.signal?.aborted ? { status: "aborted" } : { status: "failed", reason: "error" };
+    }
+  }
+  if (input.signal?.aborted) return { status: "aborted" };
 
   const prompt = promptFor(kind, model, promptPreviousSummary, inheritedTaskIntent);
   const conversation = serializeConversation(convertToLlm(source.spanMessages));
@@ -508,12 +519,15 @@ export async function generateCompaction(
   }
 
   // ---- auth --------------------------------------------------------------
+  const sessionId = ctx.sessionManager?.getSessionId?.();
+  const session = sessionId ? { sessionId } : {};
   let auth: GenerateAuth;
   try {
-    auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    auth = await ctx.modelRegistry.getApiKeyAndHeaders(model, session);
   } catch {
     return { status: "failed", reason: "auth" };
   }
+  if (input.signal?.aborted) return { status: "aborted" };
   if (!auth.ok) return { status: "failed", reason: "auth" };
 
   // ---- one bounded model call -------------------------------------------
@@ -533,19 +547,14 @@ export async function generateCompaction(
   const timerWithUnref = timer as unknown as { unref?: () => void };
   timerWithUnref.unref?.();
 
-  let sessionId: string | undefined;
-  try {
-    sessionId = ctx.sessionManager?.getSessionId?.();
-  } catch {
-    sessionId = undefined;
-  }
-
   let response: AssistantMessage;
   try {
-    response = await ctx.modelRegistry.complete(model, requestContext(prompt, conversation), {
+    const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+    response = await ctx.modelRegistry.complete(requestModel, requestContext(prompt, conversation), {
       ...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
       ...(auth.headers !== undefined ? { headers: auth.headers } : {}),
-      ...(sessionId ? { sessionId } : {}),
+      ...(auth.extraBody !== undefined ? { extraBody: auth.extraBody } : {}),
+      ...session,
       maxTokens,
       signal: controller.signal,
     });
@@ -554,7 +563,7 @@ export async function generateCompaction(
       ? { status: "aborted" }
       : {
           status: "failed",
-          reason: classifyProviderError(error instanceof Error ? error.message : undefined),
+          reason: classifyProviderError(error),
         };
   } finally {
     clearTimeout(timer);
@@ -568,14 +577,12 @@ export async function generateCompaction(
     return { status: "failed", reason: classifyProviderError(response.errorMessage) };
   }
 
+  if (response.stopReason === "length") return { status: "failed", reason: "truncated" };
   const rawText = responseText(response);
   if (rawText === "") return { status: "failed", reason: "empty" };
 
   const outputTokens = responseOutputTokens(response, rawText);
-  if (
-    response.stopReason === "length" ||
-    outputTokens >= TRUNCATION_RATIO * maxTokens
-  ) {
+  if (outputTokens >= TRUNCATION_RATIO * maxTokens) {
     return { status: "failed", reason: "truncated" };
   }
 

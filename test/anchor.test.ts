@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pathToFileURL } from "node:url";
+import { installedCompaction } from "./installed-compaction";
 import {
   anchorMatches,
   createWarmAnchorSnapshot,
@@ -7,10 +7,6 @@ import {
   type AnchorEntry,
   type WarmAnchorSnapshot,
 } from "../src/anchor";
-
-// Tests may import the internal reference implementation; src/ must not.
-const REFERENCE_PATH =
-  "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi/dist/core/compaction/warm-anchor.js";
 
 interface ReferenceModule {
   createWarmAnchorSnapshot(
@@ -23,7 +19,7 @@ interface ReferenceModule {
   ): boolean;
 }
 
-const reference = (await import(pathToFileURL(REFERENCE_PATH).href)) as ReferenceModule;
+const reference = installedCompaction as ReferenceModule;
 
 type FixtureEntry = AnchorEntry & Record<string, unknown>;
 

@@ -14,10 +14,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { setTimeout as realTimeout } from "node:timers/promises";
+import {
+  AgentSession,
+  AuthStorage,
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRegistry,
+  SessionManager,
+  SettingsManager,
+} from "@code-yeongyu/senpi";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 
-const SENPI_ROOT = "C:/Users/USER/.bun/install/global/node_modules/@code-yeongyu/senpi";
-const PIAI_ROOT = "C:/Users/USER/.bun/install/global/node_modules/@earendil-works/pi-ai";
 const CONTROL = Symbol.for("piomo.early-compaction.qa.control.v1");
 export const DEFAULT_CONTEXT_WINDOW = 100_000;
 export const DEFAULT_MAX_TOKENS = 8_192;
@@ -35,7 +44,7 @@ export interface ScriptedChat {
   text: string;
   usage: UsageNumbers;
   /** Assistant stop reason; defaults to "stop". "aborted" denies the boundary route. */
-  stopReason?: string;
+  stopReason?: AssistantMessage["stopReason"];
   /** Hold the response open until releaseChat(); the session is streaming meanwhile. */
   defer?: boolean;
 }
@@ -157,8 +166,8 @@ export interface SessionKit {
   lastChatRequest(): ProviderRequestRecord | undefined;
   applyCompaction(result: Record<string, unknown>, options: ApplyOptions): Promise<ApplyResult>;
   getMessageRevision(): number;
-  getEntries(): any[];
-  getBranch(): any[];
+  getEntries(): ReturnType<SessionManager["getEntries"]>;
+  getBranch(): ReturnType<SessionManager["getBranch"]>;
   getContextUsage(): unknown;
   getCompactionSettings(): any;
   isIdle(): boolean;
@@ -169,8 +178,8 @@ export interface SessionKit {
   readAgentFile(relativePath: string): string | undefined;
   /** Parsed early-compaction metrics events. */
   readMetrics(): any[];
-  /** Parsed builtin compaction log after flushing the async writer. */
-  readCompactionLog(): Promise<any[]>;
+  /** Read the async builtin log, allowing the observed event time to reach disk. */
+  readCompactionLog(event: string): Promise<any[]>;
   /** Emit one extension event through the live runner. */
   emit(type: string, payload?: Record<string, unknown>): Promise<unknown>;
   /** In-process reload; the probe captures the new extension context. */
@@ -192,17 +201,6 @@ export interface SessionKit {
   /** Yield to the event loop until predicate() is true (bounded, no sleeps). */
   waitFor(predicate: () => boolean, turns?: number): Promise<boolean>;
   dispose(): Promise<{ tempDirRemoved: boolean; tempDir: string }>;
-}
-
-interface Engine {
-  createAgentSession: (options: Record<string, unknown>) => Promise<{ session: any }>;
-  AuthStorage: { inMemory(): unknown };
-  ModelRegistry: { inMemory(auth: unknown): any };
-  SettingsManager: { inMemory(settings: Record<string, unknown>): unknown };
-  DefaultResourceLoader: new (options: Record<string, unknown>) => any;
-  SessionManager: { inMemory(cwd?: string): unknown };
-  AssistantMessageEventStream: new () => any;
-  AgentSession: { prototype: any };
 }
 
 const REAL_CALL_MARK = Symbol.for("piomo.early-compaction.qa.real-calls.v1");
@@ -295,36 +293,6 @@ function installRealCallInstrumentation(AgentSession: { prototype: any }, Sessio
   );
 }
 
-let enginePromise: Promise<Engine> | undefined;
-
-function loadEngine(): Promise<Engine> {
-  enginePromise ??= (async () => {
-    const load = (absolute: string) => import(pathToFileURL(absolute).href);
-    const [sdk, auth, registry, settings, loader, sessions, agentSession, piAi] = await Promise.all([
-      load(path.join(SENPI_ROOT, "dist/core/sdk.js")),
-      load(path.join(SENPI_ROOT, "dist/core/auth-storage.js")),
-      load(path.join(SENPI_ROOT, "dist/core/model-registry.js")),
-      load(path.join(SENPI_ROOT, "dist/core/settings-manager.js")),
-      load(path.join(SENPI_ROOT, "dist/core/resource-loader.js")),
-      load(path.join(SENPI_ROOT, "dist/core/session-manager.js")),
-      load(path.join(SENPI_ROOT, "dist/core/agent-session.js")),
-      load(path.join(PIAI_ROOT, "dist/index.js")),
-    ]);
-    installRealCallInstrumentation(agentSession.AgentSession, sessions.SessionManager);
-    return {
-      createAgentSession: sdk.createAgentSession as Engine["createAgentSession"],
-      AuthStorage: auth.AuthStorage as Engine["AuthStorage"],
-      ModelRegistry: registry.ModelRegistry as Engine["ModelRegistry"],
-      SettingsManager: settings.SettingsManager as Engine["SettingsManager"],
-      DefaultResourceLoader: loader.DefaultResourceLoader as Engine["DefaultResourceLoader"],
-      SessionManager: sessions.SessionManager as Engine["SessionManager"],
-      AssistantMessageEventStream: piAi.AssistantMessageEventStream as Engine["AssistantMessageEventStream"],
-      AgentSession: agentSession.AgentSession as Engine["AgentSession"],
-    };
-  })();
-  return enginePromise;
-}
-
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -395,7 +363,7 @@ function zeroCost() {
 }
 
 export async function startSession(options: SessionKitOptions): Promise<SessionKit> {
-  const engine = await loadEngine();
+  installRealCallInstrumentation(AgentSession, SessionManager);
   const tempAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "piomo-continuity-agent-"));
   const control: ControlState = { compactions: [], beforeCompact: [] };
   (globalThis as Record<symbol, unknown>)[CONTROL] = control;
@@ -418,7 +386,11 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     resolveChatStart = resolve;
   });
 
-  const makeMessage = (text: string, usage: UsageNumbers, stopReason = "stop") => ({
+  const makeMessage = (
+    text: string,
+    usage: UsageNumbers,
+    stopReason: AssistantMessage["stopReason"] = "stop",
+  ): AssistantMessage => ({
     role: "assistant",
     api: "openai-completions",
     provider: "qa-offline",
@@ -429,28 +401,36 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     usage: { ...usage, cost: zeroCost() },
   });
 
-  const makeStream = (text: string, usage: UsageNumbers, stopReason = "stop") => {
-    const message = makeMessage(text, usage, stopReason);
-    const stream = new engine.AssistantMessageEventStream();
-    stream.push({ type: "start", partial: message });
-    stream.push({ type: "done", reason: stopReason, message });
+  const finishStream = (stream: ReturnType<typeof createAssistantMessageEventStream>, message: AssistantMessage) => {
+    const reason = message.stopReason;
+    if (reason === "aborted" || reason === "error") {
+      stream.push({ type: "error", reason, error: message });
+    } else if (reason === "pending") {
+      throw new Error("session kit: cannot finish a pending scripted response");
+    } else {
+      stream.push({ type: "done", reason, message });
+    }
     stream.end(message);
+  };
+
+  const makeStream = (text: string, usage: UsageNumbers, stopReason?: AssistantMessage["stopReason"]) => {
+    const message = makeMessage(text, usage, stopReason);
+    const stream = createAssistantMessageEventStream();
+    stream.push({ type: "start", partial: message });
+    finishStream(stream, message);
     return stream;
   };
 
   const makeDeferredStream = (
     text: string,
     usage: UsageNumbers,
-    stopReason: string,
+    stopReason: AssistantMessage["stopReason"],
     releases: Array<() => void>,
   ) => {
     const message = makeMessage(text, usage, stopReason);
-    const stream = new engine.AssistantMessageEventStream();
+    const stream = createAssistantMessageEventStream();
     stream.push({ type: "start", partial: message });
-    releases.push(() => {
-      stream.push({ type: "done", reason: stopReason, message });
-      stream.end(message);
-    });
+    releases.push(() => finishStream(stream, message));
     return stream;
   };
 
@@ -458,43 +438,6 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     const text = messages.map((message) => textOf(message.content)).join("\n");
     return text.includes("EARLY COMPACTION NOTES") || text.includes("## New user requests");
   };
-
-  const uiContext = options.ui
-    ? {
-        select: async () => undefined,
-        confirm: async () => false,
-        input: async () => undefined,
-        notify: (message: string, type?: "info" | "warning" | "error") => {
-          ui.notices.push({ message, type });
-        },
-        onTerminalInput: () => () => undefined,
-        setStatus: (key: string, text: string | undefined) => {
-          ui.statuses.push({ key, text });
-        },
-        setWorkingMessage: () => undefined,
-        setWorkingVisible: () => undefined,
-        setWorkingIndicator: () => undefined,
-        setHiddenThinkingLabel: () => undefined,
-        setWidget: () => undefined,
-        setFooter: () => undefined,
-        setHeader: () => undefined,
-        setTitle: () => undefined,
-        custom: async () => undefined,
-        pasteToEditor: () => undefined,
-        setEditorText: () => undefined,
-        getEditorText: () => "",
-        editor: async () => undefined,
-        addAutocompleteProvider: () => undefined,
-        setEditorComponent: () => undefined,
-        getEditorComponent: () => undefined,
-        theme: {},
-        getAllThemes: () => [],
-        getTheme: () => undefined,
-        setTheme: () => ({ success: false, error: "UI not available" }),
-        getToolsExpanded: () => false,
-        setToolsExpanded: () => undefined,
-      }
-    : undefined;
 
   let extensionPath = "";
   try {
@@ -508,7 +451,7 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     const extensionPaths =
       options.probeFirst === false ? [...extras, extensionPath] : [extensionPath, ...extras];
 
-    const settingsManager = engine.SettingsManager.inMemory({
+    const settingsManager = SettingsManager.inMemory({
       compaction: {
         enabled: true,
         speculativeEnabled: false,
@@ -518,7 +461,7 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       },
       extensions: extensionPaths,
     });
-    const loader = new engine.DefaultResourceLoader({
+    const loader = new DefaultResourceLoader({
       cwd: options.cwd,
       agentDir: tempAgentDir,
       settingsManager,
@@ -537,8 +480,8 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       typeof extension?.path === "string" ? extension.path : String(extension?.resolvedPath ?? "unknown"),
     );
 
-    const authStorage = engine.AuthStorage.inMemory();
-    const registry = engine.ModelRegistry.inMemory(authStorage);
+    const authStorage = AuthStorage.inMemory();
+    const registry = ModelRegistry.inMemory(authStorage);
     const registerOffline = (providerName: string, baseUrl: string, api: string) => {
       registry.registerProvider(providerName, {
         api,
@@ -636,12 +579,12 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     if (!resolvedModel) throw new Error("session kit: local model was not registered");
 
     const sessionManager = options.sessionFile
-      ? (engine.SessionManager as any).open(options.sessionFile)
+      ? await SessionManager.openAsync(options.sessionFile)
       : options.sessionDir
-        ? engine.SessionManager.create(options.cwd, options.sessionDir)
-        : engine.SessionManager.inMemory(options.cwd);
+        ? SessionManager.create(options.cwd, options.sessionDir)
+        : SessionManager.inMemory(options.cwd);
 
-    const { session } = await engine.createAgentSession({
+    const { session } = await createAgentSession({
       cwd: options.cwd,
       agentDir: tempAgentDir,
       model: resolvedModel,
@@ -651,6 +594,17 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       sessionManager,
       noTools: "all",
     });
+    const uiContext = options.ui
+      ? {
+          ...session.extensionRunner.getUIContext(),
+          notify(message: string, type?: "info" | "warning" | "error") {
+            ui.notices.push({ message, type });
+          },
+          setStatus(key: string, text: string | undefined) {
+            ui.statuses.push({ key, text });
+          },
+        }
+      : undefined;
     await session.bindExtensions({
       mode: options.mode ?? "print",
       ...(uiContext ? { uiContext } : {}),
@@ -713,10 +667,10 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
         return ctx.getMessageRevision() as number;
       },
       getEntries() {
-        return session.sessionManager.getEntries() as any[];
+        return session.sessionManager.getEntries();
       },
       getBranch() {
-        return session.sessionManager.getBranch() as any[];
+        return session.sessionManager.getBranch();
       },
       getContextUsage() {
         return session.getContextUsage();
@@ -728,7 +682,7 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
         return session.isIdle === true;
       },
       hasPendingMessages() {
-        return session.hasPendingMessages === true || control.ctx?.hasPendingMessages?.() === true;
+        return session.pendingMessageCount > 0 || control.ctx?.hasPendingMessages?.() === true;
       },
       isStreaming() {
         return session.isStreaming === true;
@@ -740,21 +694,20 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       readMetrics() {
         return readJsonLines("early-compaction/metrics.jsonl");
       },
-      async readCompactionLog() {
-        try {
-          const log = await import(
-            pathToFileURL(path.join(SENPI_ROOT, "dist/core/extensions/builtin/compaction/log.js")).href
-          );
-          await log.flushCompactionLogs?.();
-        } catch {
-          // The log is optional evidence.
+      async readCompactionLog(event: string) {
+        let log = readJsonLines("logs/compaction.log");
+        // The bundle no longer exports the writer's flush hook. Wait for the
+        // actual log record, using real time even in fake-clock scenarios.
+        for (let attempt = 0; attempt < 100 && !log.some((entry) => entry.event === event); attempt++) {
+          await realTimeout(10);
+          log = readJsonLines("logs/compaction.log");
         }
-        return readJsonLines("logs/compaction.log");
+        return log;
       },
       async emit(type: string, payload?: Record<string, unknown>) {
         const runner = session.extensionRunner;
         if (!runner || typeof runner.emit !== "function") return undefined;
-        return await runner.emit({ type, ...(payload ?? {}) });
+        return await runner.emit({ type, ...(payload ?? {}) } as Parameters<typeof runner.emit>[0]);
       },
       async reload() {
         return await session.reload();
@@ -790,7 +743,7 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       async shutdown(reason = "reload") {
         const runner = session.extensionRunner;
         if (typeof runner?.hasHandlers === "function" && runner.hasHandlers("session_shutdown")) {
-          await runner.emit({ type: "session_shutdown", reason });
+          await runner.emit({ type: "session_shutdown", reason } as Parameters<typeof runner.emit>[0]);
         }
       },
       async waitForChatStart() {
@@ -814,20 +767,14 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       async dispose() {
         if (disposed) return disposed;
         try {
-          const runner = session.extensionRunner;
-          if (typeof runner?.hasHandlers === "function" && runner.hasHandlers("session_shutdown")) {
-            await runner.emit({ type: "session_shutdown", reason: "quit" });
-          }
+          session.dispose();
+          await session.whenToolChildClosed();
         } finally {
-          try {
-            session.dispose();
-          } finally {
-            fs.rmSync(tempAgentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-            if ((globalThis as Record<symbol, unknown>)[CONTROL] === control) {
-              delete (globalThis as Record<symbol, unknown>)[CONTROL];
-            }
-            disposed = { tempDirRemoved: !fs.existsSync(tempAgentDir), tempDir: tempAgentDir };
+          fs.rmSync(tempAgentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+          if ((globalThis as Record<symbol, unknown>)[CONTROL] === control) {
+            delete (globalThis as Record<symbol, unknown>)[CONTROL];
           }
+          disposed = { tempDirRemoved: !fs.existsSync(tempAgentDir), tempDir: tempAgentDir };
         }
         return disposed;
       },
@@ -913,8 +860,8 @@ export async function runArm(config: ArmConfig): Promise<ArmResult> {
     afterPrompt1 = {
       usage: kit.getContextUsage(),
       revision: kit.getMessageRevision(),
-      entries: kit.getEntries().length,
-      branch: kit.getBranch().length,
+      entries: (await kit.getEntries()).length,
+      branch: (await kit.getBranch()).length,
       model: kit.session.model
         ? {
             contextWindow: kit.session.model.contextWindow,
@@ -927,12 +874,12 @@ export async function runArm(config: ArmConfig): Promise<ArmResult> {
 
     if (config.arm === "mod") {
       if (!config.mod) throw new Error("mod arm requires mod result data");
-      const branch = kit.getBranch();
+      const branch = await kit.getBranch();
       const kept = branch[config.mod.cutIndex];
       if (!kept?.id) {
         throw new Error(`mod arm: no branch entry at cut index ${config.mod.cutIndex}`);
       }
-      const entriesBefore = kit.getEntries().length;
+      const entriesBefore = (await kit.getEntries()).length;
       const revision = kit.getMessageRevision();
       const result = {
         summary: config.mod.summary,
@@ -944,7 +891,7 @@ export async function runArm(config: ArmConfig): Promise<ArmResult> {
         reason: "extension",
         expectedRevision: revision - 1,
       });
-      const entriesAfterStale = kit.getEntries().length;
+      const entriesAfterStale = (await kit.getEntries()).length;
       const applied = await kit.applyCompaction(result, {
         reason: "extension",
         expectedRevision: revision,
@@ -960,8 +907,8 @@ export async function runArm(config: ArmConfig): Promise<ArmResult> {
 
     await kit.prompt(config.prompt2);
 
-    const entries = kit.getEntries();
-    const branch = kit.getBranch();
+    const entries = await kit.getEntries();
+    const branch = await kit.getBranch();
     const compactionEntry = entries.find((entry) => entry.type === "compaction") ?? null;
     const cutIndex =
       compactionEntry === null
@@ -975,7 +922,7 @@ export async function runArm(config: ArmConfig): Promise<ArmResult> {
             cutIndex,
             tokensBefore: compactionEntry.tokensBefore,
             details: compactionEntry.details,
-            fromExtension: compactionEntry.fromExtension === true,
+            fromExtension: kit.compactionEvents.some((event) => event.entryId === compactionEntry.id && event.fromExtension),
           };
     result = {
       arm: config.arm,
