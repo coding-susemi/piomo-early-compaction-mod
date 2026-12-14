@@ -5,7 +5,13 @@ import {
   type SessionEntry,
 } from "@code-yeongyu/senpi";
 import { computeEffectiveKeepRecentTokens } from "../src/policy";
-import { prepareSource, type PrepareSettings } from "../src/prepare";
+import {
+  estimateConservativeBranchTokens,
+  estimateConservativeMessageTokens,
+  estimateConservativePayloadTokens,
+  prepareSource,
+  type PrepareSettings,
+} from "../src/prepare";
 
 interface ReferencePreparation {
   firstKeptEntryId: string;
@@ -361,5 +367,46 @@ describe("prepareSource", () => {
     });
     expect(tamperedPrepared?.previousManifestRejected).toBe(true);
     expect(tamperedPrepared?.previousManifest?.windowsPaths ?? []).not.toContain("C:\\prior\\keep.ts");
+  });
+});
+
+describe("conservative estimate fallback", () => {
+  test("counts ASCII, non-ASCII, and tool structure conservatively without dropping below builtin estimate", () => {
+    const toolCallMsg = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "가".repeat(300) },
+        { type: "toolCall", id: "c1", name: "read", arguments: { path: "src/app.ts", limit: 200 } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 0,
+    };
+    const tokens = estimateConservativeMessageTokens(toolCallMsg);
+    // 300 CJK chars * 2 = 600 weighted + tool name/args (~40) => ceil(~640/3) + 16 + 12 >= 240
+    expect(tokens).toBeGreaterThanOrEqual(240);
+
+    const smallMsg = { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 0 };
+    expect(estimateConservativeMessageTokens(smallMsg)).toBeLessThan(30);
+  });
+
+  test("estimates outbound provider payloads and compacted branches accurately", () => {
+    const payloadTokens = estimateConservativePayloadTokens({
+      systemPrompt: "s".repeat(300),
+      messages: [
+        { role: "user", content: [{ type: "text", text: "u".repeat(3_000) }], timestamp: 0 },
+        { role: "toolResult", content: [{ type: "text", text: "r".repeat(6_000) }], timestamp: 0 },
+      ],
+      tools: [{ name: "read", description: "read file" }],
+    });
+    expect(payloadTokens).toBeGreaterThan(3_000);
+
+    const branch = new Branch();
+    branch.user("u".repeat(12_000));
+    const kept = branch.user("kept".repeat(50));
+    branch.compaction("Prior compact summary.", kept.id);
+    branch.assistant("a".repeat(300));
+    // Old u(12_000) before compaction must not be double-counted after compaction.
+    const branchTokens = estimateConservativeBranchTokens(branch.entries);
+    expect(branchTokens).toBeLessThan(1_000);
   });
 });

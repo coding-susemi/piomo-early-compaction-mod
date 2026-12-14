@@ -20,7 +20,7 @@ import {
 import type { MetricsEventName, MetricsFieldsFor } from "../src/metrics";
 import type { ActivateResult, InstallOverrideResult } from "../src/override";
 import { DEFAULTS, type CacheState, type PolicyConfig } from "../src/policy";
-import type { PrepareSourceInput, PreparedSource } from "../src/prepare";
+import { prepareSource, type PrepareSourceInput, type PreparedSource } from "../src/prepare";
 import { STATUS_KEY } from "../src/surface";
 
 const TIMESTAMP = new Date(0).toISOString();
@@ -1681,4 +1681,280 @@ test("notes+manifest mode passes manifest=true while plain notes omits it", asyn
   await flush();
   expect(plain.generateCalls).toHaveLength(1);
   expect("manifest" in plain.generateCalls[0]!).toBe(false);
+});
+
+describe("usage: 0 / absent conservative fallback", () => {
+  function makeToolBurstBranch(charsPerTurn: number, turns: number): SessionEntry[] {
+    const entries: SessionEntry[] = [];
+    let parentId: string | null = null;
+    const push = (id: string, msg: Record<string, unknown>) => {
+      entries.push({
+        id,
+        parentId,
+        timestamp: TIMESTAMP,
+        type: "message",
+        message: msg,
+      } as unknown as SessionEntry);
+      parentId = id;
+    };
+    push("u0", { role: "user", content: [{ type: "text", text: "investigate huge files" }], timestamp: 0 });
+    for (let i = 0; i < turns; i++) {
+      push(`a-${i}`, {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: `call-${i}`, name: "read", arguments: { path: `chunk-${i}.js` } },
+        ],
+        stopReason: "toolUse",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        timestamp: 0,
+      });
+      push(`tr-${i}`, {
+        role: "toolResult",
+        toolCallId: `call-${i}`,
+        toolName: "read",
+        content: [{ type: "text", text: "x".repeat(charsPerTurn) }],
+        isError: false,
+        timestamp: 0,
+      });
+    }
+    push("a-last", {
+      role: "assistant",
+      content: [{ type: "text", text: "continuing" }],
+      stopReason: "stop",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+      timestamp: 0,
+    });
+    return entries;
+  }
+
+  function appendToolBurstTurns(
+    entries: SessionEntry[],
+    charsPerTurn: number,
+    startIndex: number,
+    extraTurns: number,
+  ): SessionEntry[] {
+    const next = [...entries];
+    let parentId = next[next.length - 1]?.id ?? null;
+    for (let i = startIndex; i < startIndex + extraTurns; i++) {
+      const aId = `a-extra-${i}`;
+      next.push({
+        id: aId,
+        parentId,
+        timestamp: TIMESTAMP,
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: `call-extra-${i}`, name: "read", arguments: { path: `chunk-${i}.js` } },
+          ],
+          stopReason: "toolUse",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+          timestamp: 0,
+        },
+      } as unknown as SessionEntry);
+      parentId = aId;
+      const trId = `tr-extra-${i}`;
+      next.push({
+        id: trId,
+        parentId,
+        timestamp: TIMESTAMP,
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: `call-extra-${i}`,
+          toolName: "read",
+          content: [{ type: "text", text: "x".repeat(charsPerTurn) }],
+          isError: false,
+          timestamp: 0,
+        },
+      } as unknown as SessionEntry);
+      parentId = trId;
+    }
+    return next;
+  }
+
+  test("intermediate usage: 0 bursts trigger preparation and threshold compaction before 1M window is exceeded", async () => {
+    const h = await makeHarness({
+      config: makeConfig("notes", { startJitterMaxMs: 0 }),
+      prepare: prepareSource,
+    });
+    h.ctx.usage = { tokens: 0, contextWindow: 1_000_000 };
+    // Start burst at ~450K tokens (>= 0.40 * 1M = 400K, < 0.80 * 1M = 800K)
+    h.ctx.branch = makeToolBurstBranch(30_000, 15);
+    h.ctx.revision += 1;
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+
+    expect(h.generateCalls).toHaveLength(1);
+    expect(h.handle.getSession()?.phase).toBe("READY");
+    expect(h.metrics.find("threshold_cross")).toHaveLength(0);
+
+    // Discard stale READY from 450K on jump to ~750K, advance past cooldown, prepare fresh at ~750K
+    h.ctx.branch = makeToolBurstBranch(30_000, 25);
+    h.ctx.revision += 1;
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+
+    h.advance(65_000);
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("READY");
+
+    // Append +60K tokens (within 100K stale allowance) -> ~810K >= 800K threshold, < 1M
+    h.ctx.branch = appendToolBurstTurns(h.ctx.branch, 30_000, 0, 2);
+    h.ctx.revision += 1;
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+
+    expect(h.metrics.find("threshold_cross")).toHaveLength(1);
+    expect(h.metrics.find("threshold_cross")[0]!.fields.U).toBeGreaterThanOrEqual(800_000);
+    expect(h.metrics.find("threshold_cross")[0]!.fields.U).toBeLessThan(1_000_000);
+    expect(h.ctx.applyCalls).toHaveLength(1);
+    expect(lastApply(h)?.route).toBe("threshold");
+  });
+
+  test("stale positive usage followed by intermediate usage: 0 message_end/payload burst still triggers compaction", async () => {
+    const h = await makeHarness({
+      config: makeConfig("notes", { startJitterMaxMs: 0 }),
+      prepare: prepareSource,
+    });
+    // Host stuck reporting Turn 1's 2,000 tokens while agy.exe acp emits usage: 0 intermediate tool turns.
+    h.ctx.usage = { tokens: 2_000, contextWindow: 1_000_000 };
+    h.ctx.branch = makeToolBurstBranch(30_000, 25);
+    h.ctx.revision += 1;
+
+    await h.pi.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          systemPrompt: "sys",
+          messages: h.ctx.branch.map((e) => (e as { message: unknown }).message),
+        },
+        model: MODEL,
+      },
+      h.ctx,
+    );
+    await h.pi.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "big.js" } }],
+          stopReason: "toolUse",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        },
+      },
+      h.ctx,
+    );
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+
+    expect(h.generateCalls).toHaveLength(1);
+    expect(h.handle.getSession()?.phase).toBe("READY");
+
+    // Grow payload across 0.80 * 1M threshold (+60K, within 100K allowance) while host usage stays stuck at 2,000
+    h.ctx.branch = appendToolBurstTurns(h.ctx.branch, 30_000, 0, 2);
+    h.ctx.revision += 1;
+    await h.pi.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          systemPrompt: "sys",
+          messages: h.ctx.branch.map((e) => (e as { message: unknown }).message),
+        },
+        model: MODEL,
+      },
+      h.ctx,
+    );
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+
+    expect(h.ctx.applyCalls).toHaveLength(1);
+    expect(lastApply(h)?.route).toBe("threshold");
+  });
+
+  test("real usage present keeps thresholds unchanged and resets fallback after real usage returns", async () => {
+    const h = await makeHarness({
+      config: makeConfig("notes", { startJitterMaxMs: 0 }),
+      prepare: prepareSource,
+    });
+    // Real usage just below 0.40 * 100K start ratio: must not start.
+    h.ctx.usage = { tokens: 39_999, contextWindow: 100_000 };
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+    expect(h.generateCalls).toHaveLength(0);
+
+    // Saw one usage: 0 turn, then real usage > 0 arrived on message_end -> resets fallback,
+    // so 59,999 (< 60,000 threshold on 100K window) does not falsely cross threshold.
+    h.ctx.branch = makeToolBurstBranch(12_000, 20);
+    h.ctx.revision += 1;
+    await h.pi.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: { role: "assistant", content: [], stopReason: "toolUse" },
+      },
+      h.ctx,
+    );
+    await h.pi.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "ok" }],
+          stopReason: "stop",
+          usage: { input: 59_999, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60_009 },
+        },
+      },
+      h.ctx,
+    );
+    h.ctx.usage = { tokens: 59_999, contextWindow: 100_000 };
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+
+    expect(h.metrics.find("threshold_cross")).toHaveLength(0);
+    expect(h.generateCalls).toHaveLength(1);
+
+    h.ctx.usage = { tokens: 60_000, contextWindow: 100_000 };
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+    expect(h.metrics.find("threshold_cross")).toHaveLength(1);
+    expect(h.metrics.find("threshold_cross")[0]!.fields.U).toBe(60_000);
+  });
+
+  test("small contexts with usage: 0 / absent do not prematurely start or compact", async () => {
+    const h = await makeHarness({
+      config: makeConfig("notes", { startJitterMaxMs: 0 }),
+      prepare: prepareSource,
+    });
+    h.ctx.usage = { tokens: null, contextWindow: 1_000_000 };
+    h.ctx.branch = makeToolBurstBranch(2_000, 4);
+
+    await h.pi.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "small reply" }],
+          stopReason: "stop",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        },
+      },
+      h.ctx,
+    );
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+
+    expect(h.generateCalls).toHaveLength(0);
+    expect(h.ctx.applyCalls).toHaveLength(0);
+    expect(h.metrics.find("threshold_cross")).toHaveLength(0);
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+  });
 });

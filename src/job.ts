@@ -14,7 +14,7 @@
  * metrics event so a reload cannot take the process down.
  */
 import { createHash } from "node:crypto";
-import { estimateTokens } from "@code-yeongyu/senpi";
+import { calculateContextTokens, estimateTokens } from "@code-yeongyu/senpi";
 import type {
   CompactionResult,
   CompactionSettings,
@@ -64,6 +64,9 @@ import {
   type RunEndState,
 } from "./policy";
 import {
+  estimateConservativeBranchTokens,
+  estimateConservativeMessageTokens,
+  estimateConservativePayloadTokens,
   prepareSource,
   type PrepareSourceInput,
   type PreparedSource,
@@ -238,6 +241,7 @@ interface JobRecord {
   kind: JobKind;
   startedAt: number;
   source: PreparedSource;
+  baselineTokens: number;
   anchor: WarmAnchorSnapshot;
   fingerprint: string;
   branchTailId: string;
@@ -326,6 +330,27 @@ function readAssistantUsage(message: unknown):
     return undefined;
   }
   return { input, cacheRead, cacheWrite };
+}
+
+function hasPositiveAssistantUsage(message: unknown): boolean {
+  const record = asRecord(message);
+  if (record?.role !== "assistant") return false;
+  if (record.stopReason === "aborted" || record.stopReason === "error") return false;
+  const usage = asRecord(record.usage);
+  if (!usage) return false;
+  try {
+    if (calculateContextTokens(usage as unknown as Parameters<typeof calculateContextTokens>[0]) > 0) {
+      return true;
+    }
+  } catch {
+    // Fall back to direct numeric field check below.
+  }
+  const total = finiteNonNegative(usage.totalTokens) ?? 0;
+  const input = finiteNonNegative(usage.input) ?? 0;
+  const output = finiteNonNegative(usage.output) ?? 0;
+  const cacheRead = finiteNonNegative(usage.cacheRead) ?? 0;
+  const cacheWrite = finiteNonNegative(usage.cacheWrite) ?? 0;
+  return total > 0 || input + output + cacheRead + cacheWrite > 0;
 }
 
 function isCurrentTodoEntry(entry: SessionEntry): boolean {
@@ -456,6 +481,11 @@ export class JobController {
   #cacheRead: { observeAgain: boolean } | undefined;
   #cacheCursorNeedsSeed = true;
   #jobSeq = 0;
+  #sawUnreportedUsageTurn = false;
+  #messagesSinceRealUsageTokens = 0;
+  #lastProviderPayloadTokens: number | null = null;
+  #cachedBranchEstimate: { revision: number; length: number; tailId: string; tokens: number } | undefined;
+  #branchEstimateRead: { revision: number } | undefined;
   /**
    * Estimated tokens of the previous summary whose rewrite ran out of output
    * budget. While the previous summary is at least this large, a rewrite would
@@ -687,6 +717,7 @@ export class JobController {
     this.#lastPreparedTokens = null;
     this.#lastAppliedTokens = null;
     this.#thresholdCrossed = false;
+    this.#resetFallbackState();
     this.#seedCacheWarmCursor();
   }
 
@@ -707,6 +738,20 @@ export class JobController {
     if (!this.#bind(ctx)) return;
     try {
       this.#cache.observeMessageEnd(event.message);
+      const record = asRecord(event.message);
+      const role = typeof record?.role === "string" ? record.role : undefined;
+      if (role === "assistant") {
+        if (hasPositiveAssistantUsage(event.message)) {
+          this.#sawUnreportedUsageTurn = false;
+          this.#messagesSinceRealUsageTokens = 0;
+          this.#lastProviderPayloadTokens = null;
+        } else if (record?.stopReason !== "aborted" && record?.stopReason !== "error") {
+          this.#sawUnreportedUsageTurn = true;
+          this.#messagesSinceRealUsageTokens += estimateConservativeMessageTokens(event.message);
+        }
+      } else if (role !== undefined && role !== "system") {
+        this.#messagesSinceRealUsageTokens += estimateConservativeMessageTokens(event.message);
+      }
       if (!this.#nextUsagePending) return;
       const usage = readAssistantUsage(event.message);
       if (usage === undefined) return;
@@ -738,6 +783,10 @@ export class JobController {
         payload: event.payload,
         model: event.model ?? ctx.model,
       });
+      const payloadTokens = estimateConservativePayloadTokens(event.payload);
+      if (payloadTokens > 0) {
+        this.#lastProviderPayloadTokens = payloadTokens;
+      }
     } catch {
       this.#recordInternalError("before-provider-request");
     }
@@ -861,7 +910,7 @@ export class JobController {
     }
   }
 
-  #startUsage(ctx: JobContext): { tokens: number; window: number } | undefined {
+  #startUsage(ctx: JobContext): { tokens: number; window: number; fallbackUsed: boolean } | undefined {
     if (ctx.isCompacting?.() === true) return undefined;
     const usage = this.#observeUsage();
     if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
@@ -880,12 +929,12 @@ export class JobController {
       random: () => 0,
       config: this.#config.policy,
     });
-    return decision.start ? { tokens: usage.tokens, window: usage.window } : undefined;
+    return decision.start ? { tokens: usage.tokens, window: usage.window, fallbackUsed: usage.fallbackUsed } : undefined;
   }
 
   #startFromBranch(
     ctx: JobContext,
-    usage: { tokens: number; window: number },
+    usage: { tokens: number; window: number; fallbackUsed: boolean },
     branch: readonly SessionEntry[],
   ): void {
     const settings = ctx.getCompactionSettings();
@@ -921,11 +970,16 @@ export class JobController {
         ? "notes"
         : chosenKind;
 
+    const baselineTokens = usage.fallbackUsed
+      ? Math.max(source.tokensBefore, usage.tokens)
+      : source.tokensBefore;
+
     const job: JobRecord = {
       id: `ec-${this.#now().toString(36)}-${++this.#jobSeq}`,
       kind,
       startedAt: this.#now(),
       source,
+      baselineTokens,
       anchor,
       fingerprint: fingerprint(source.previousSummary, branch.slice(0, cutIndex)),
       branchTailId: branch[branch.length - 1]?.id ?? "",
@@ -934,7 +988,7 @@ export class JobController {
 
     this.#job = job;
     this.#phase = "GENERATING";
-    this.#lastPreparedTokens = source.tokensBefore;
+    this.#lastPreparedTokens = baselineTokens;
     this.#startTimes.push(this.#now());
     this.#emit("job_start", {
       jobId: job.id,
@@ -1101,6 +1155,7 @@ export class JobController {
       kind: "notes",
       startedAt: this.#now(),
       source: failed.source,
+      baselineTokens: failed.baselineTokens,
       anchor: failed.anchor,
       fingerprint: failed.fingerprint,
       branchTailId: failed.branchTailId,
@@ -1207,10 +1262,10 @@ export class JobController {
       return undefined;
     }
 
-    const usage = this.#observeUsage();
+    const usage = this.#observeUsage({ branch });
     if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
 
-    const appended = Math.max(0, usage.tokens - job.source.tokensBefore);
+    const appended = Math.max(0, usage.tokens - job.baselineTokens);
     const allowance = Math.max(
       job.source.keepRecentEff,
       this.#config.policy.staleWindowRatio * usage.window,
@@ -1481,13 +1536,30 @@ export class JobController {
   // Usage, threshold and compaction bookkeeping
   // -------------------------------------------------------------------------
 
-  #observeUsage(): { tokens: number | null; window: number } | undefined {
+  #observeUsage(
+    options?: { branch?: readonly SessionEntry[] },
+  ): { tokens: number | null; window: number; fallbackUsed: boolean } | undefined {
     const ctx = this.#ctx;
     if (!ctx) return undefined;
     try {
       const usage = ctx.getContextUsage();
       const window = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
-      const tokens = usage?.tokens ?? null;
+      const reportedTokens = usage?.tokens ?? null;
+      let tokens = reportedTokens;
+      let fallbackUsed = false;
+
+      if (window > 0 && (reportedTokens === null || reportedTokens <= 0 || this.#sawUnreportedUsageTurn)) {
+        const fallbackTokens = this.#estimateFallbackTokens(ctx, reportedTokens, options?.branch);
+        if (fallbackTokens > 0) {
+          const floor = reportedTokens !== null && reportedTokens > 0 ? reportedTokens : 0;
+          const candidate = Math.max(floor, fallbackTokens);
+          if (reportedTokens === null || reportedTokens <= 0 || candidate > reportedTokens) {
+            tokens = candidate;
+            fallbackUsed = true;
+          }
+        }
+      }
+
       if (tokens !== null && window > 0) {
         const threshold = Math.round(
           window * computeEffectiveThreshold(window, this.#lastYieldValue),
@@ -1501,16 +1573,124 @@ export class JobController {
           this.#thresholdCrossed = false;
         }
       }
-      return { tokens, window };
+      return { tokens, window, fallbackUsed };
     } catch {
       this.#recordInternalError("usage");
       return undefined;
     }
   }
 
+  #resetFallbackState(): void {
+    this.#sawUnreportedUsageTurn = false;
+    this.#messagesSinceRealUsageTokens = 0;
+    this.#lastProviderPayloadTokens = null;
+    this.#cachedBranchEstimate = undefined;
+    this.#branchEstimateRead = undefined;
+  }
+
+  #estimateFallbackTokens(
+    ctx: JobContext,
+    reportedTokens: number | null,
+    providedBranch?: readonly SessionEntry[],
+  ): number {
+    let systemPrompt = "";
+    try {
+      systemPrompt = ctx.getSystemPrompt?.() ?? "";
+    } catch {
+      systemPrompt = "";
+    }
+
+    let branchTokens = 0;
+    try {
+      const revision = ctx.getMessageRevision();
+      if (providedBranch !== undefined) {
+        const tailId = providedBranch[providedBranch.length - 1]?.id ?? "";
+        if (
+          this.#cachedBranchEstimate?.revision === revision &&
+          this.#cachedBranchEstimate.length === providedBranch.length &&
+          this.#cachedBranchEstimate.tailId === tailId
+        ) {
+          branchTokens = this.#cachedBranchEstimate.tokens;
+        } else {
+          branchTokens = estimateConservativeBranchTokens(providedBranch, systemPrompt);
+          this.#cachedBranchEstimate = { revision, length: providedBranch.length, tailId, tokens: branchTokens };
+        }
+      } else {
+        const branch = ctx.sessionManager.getBranch();
+        if (!("then" in branch)) {
+          const tailId = branch[branch.length - 1]?.id ?? "";
+          if (
+            this.#cachedBranchEstimate?.revision === revision &&
+            this.#cachedBranchEstimate.length === branch.length &&
+            this.#cachedBranchEstimate.tailId === tailId
+          ) {
+            branchTokens = this.#cachedBranchEstimate.tokens;
+          } else {
+            branchTokens = estimateConservativeBranchTokens(branch, systemPrompt);
+            this.#cachedBranchEstimate = { revision, length: branch.length, tailId, tokens: branchTokens };
+          }
+        } else {
+          branchTokens = this.#cachedBranchEstimate?.tokens ?? 0;
+          if (
+            this.#cachedBranchEstimate?.revision !== revision &&
+            this.#branchEstimateRead?.revision !== revision
+          ) {
+            this.#refreshBranchEstimateAsync(ctx, revision, branch, systemPrompt);
+          }
+        }
+      }
+    } catch {
+      branchTokens = this.#cachedBranchEstimate?.tokens ?? 0;
+    }
+
+    const systemTokens =
+      systemPrompt.length > 0 ? estimateConservativeMessageTokens({ role: "system", content: systemPrompt }) : 0;
+    const messageAccumulator =
+      this.#messagesSinceRealUsageTokens > 0
+        ? (reportedTokens !== null && reportedTokens > 0 ? reportedTokens : systemTokens) +
+          this.#messagesSinceRealUsageTokens
+        : 0;
+
+    return Math.max(
+      branchTokens,
+      this.#lastProviderPayloadTokens ?? 0,
+      messageAccumulator,
+    );
+  }
+
+  #refreshBranchEstimateAsync(
+    ctx: JobContext,
+    revision: number,
+    branch: Promise<readonly SessionEntry[]>,
+    systemPrompt: string,
+  ): void {
+    const token = this.#token;
+    const marker = { revision };
+    this.#branchEstimateRead = marker;
+    void branch.then(
+      (entries) => {
+        if (this.#branchEstimateRead === marker) this.#branchEstimateRead = undefined;
+        if (!this.#isLive(token) || !this.#branchContext(ctx)) return;
+        const tokens = estimateConservativeBranchTokens(entries, systemPrompt);
+        this.#cachedBranchEstimate = {
+          revision,
+          length: entries.length,
+          tailId: entries[entries.length - 1]?.id ?? "",
+          tokens,
+        };
+        this.#observeUsage({ branch: entries });
+        this.#maybeStartJob();
+      },
+      () => {
+        if (this.#branchEstimateRead === marker) this.#branchEstimateRead = undefined;
+      },
+    );
+  }
+
   #applyAcceptedCompaction(entry: CompactionEntryLike): void {
     this.#thresholdCrossed = false;
     this.#nextUsagePending = true;
+    this.#resetFallbackState();
 
     const yieldValue = structuralYield(entry);
     if (yieldValue !== undefined) {
@@ -1650,6 +1830,7 @@ export class JobController {
     this.#startRead = undefined;
     this.#applyRead = undefined;
     this.#cacheRead = undefined;
+    this.#branchEstimateRead = undefined;
   }
 
   #isLive(token: number): boolean {

@@ -302,3 +302,213 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
     keepRecentEff,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Conservative character/structure fallback estimation (for usage: 0 / absent)
+// ---------------------------------------------------------------------------
+
+const CONSERVATIVE_CHARS_PER_TOKEN = 3;
+const CONSERVATIVE_IMAGE_CHARS = 4_800;
+const CONSERVATIVE_MESSAGE_OVERHEAD_TOKENS = 16;
+const CONSERVATIVE_TOOL_OVERHEAD_TOKENS = 12;
+const MAX_WALK_DEPTH = 6;
+
+function weightedCharCount(text: string): number {
+  let weight = 0;
+  for (let i = 0; i < text.length; i++) {
+    weight += text.charCodeAt(i) > 0x7f ? 2 : 1;
+  }
+  return weight;
+}
+
+function safeJsonChars(value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value === "string") return weightedCharCount(value);
+  try {
+    return weightedCharCount(JSON.stringify(value) ?? "");
+  } catch {
+    return 0;
+  }
+}
+
+function walkContentStats(
+  value: unknown,
+  seen: Set<object>,
+  depth: number,
+): { chars: number; toolBlocks: number } {
+  if (value === undefined || value === null) return { chars: 0, toolBlocks: 0 };
+  if (typeof value === "string") return { chars: weightedCharCount(value), toolBlocks: 0 };
+  if (typeof value === "number" || typeof value === "boolean") {
+    return { chars: String(value).length, toolBlocks: 0 };
+  }
+  if (typeof value !== "object" || depth > MAX_WALK_DEPTH) return { chars: 0, toolBlocks: 0 };
+  if (seen.has(value)) return { chars: 0, toolBlocks: 0 };
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    let chars = 0;
+    let toolBlocks = 0;
+    for (const item of value) {
+      const sub = walkContentStats(item, seen, depth + 1);
+      chars += sub.chars;
+      toolBlocks += sub.toolBlocks;
+    }
+    return { chars, toolBlocks };
+  }
+
+  const record = value as Record<string, unknown>;
+  const type = record.type;
+  if (type === "text" && typeof record.text === "string") {
+    return { chars: weightedCharCount(record.text), toolBlocks: 0 };
+  }
+  if (type === "thinking" && typeof record.thinking === "string") {
+    return { chars: weightedCharCount(record.thinking), toolBlocks: 0 };
+  }
+  if (type === "image") {
+    return { chars: CONSERVATIVE_IMAGE_CHARS, toolBlocks: 0 };
+  }
+  if (type === "toolCall") {
+    const nameChars = typeof record.name === "string" ? weightedCharCount(record.name) : 0;
+    const argChars = safeJsonChars(record.arguments);
+    return { chars: nameChars + argChars, toolBlocks: 1 };
+  }
+
+  let chars = 0;
+  let toolBlocks = 0;
+  for (const [key, field] of Object.entries(record)) {
+    if (key === "usage" || key === "timestamp" || key === "role" || key === "stopReason") {
+      continue;
+    }
+    const sub = walkContentStats(field, seen, depth + 1);
+    chars += sub.chars;
+    toolBlocks += sub.toolBlocks;
+  }
+  return { chars, toolBlocks };
+}
+
+/**
+ * Conservative character/structure token estimate for a single message.
+ * Never returns less than the builtin `estimateTokens` for valid messages.
+ */
+export function estimateConservativeMessageTokens(message: unknown): number {
+  if (typeof message !== "object" || message === null) return 0;
+  let builtinEstimate = 0;
+  try {
+    builtinEstimate = estimateTokens(message as Parameters<typeof estimateTokens>[0]);
+  } catch {
+    builtinEstimate = 0;
+  }
+
+  const record = message as Record<string, unknown>;
+  const role = typeof record.role === "string" ? record.role : undefined;
+  const seen = new Set<object>();
+  let chars = 0;
+  let toolBlocks = role === "toolResult" ? 1 : 0;
+
+  if (role === "system") {
+    const c = walkContentStats(record.content, seen, 0);
+    chars += c.chars;
+    toolBlocks += c.toolBlocks;
+    if (record.sections && typeof record.sections === "object") {
+      for (const section of Object.values(record.sections as Record<string, unknown>)) {
+        if (typeof section === "string") chars += weightedCharCount(section);
+      }
+    }
+    if (record.toolsAdded !== undefined) chars += safeJsonChars(record.toolsAdded);
+  } else if (role === "bashExecution") {
+    if (typeof record.command === "string") chars += weightedCharCount(record.command);
+    if (typeof record.output === "string") chars += weightedCharCount(record.output);
+  } else if (role === "branchSummary" || role === "compactionSummary") {
+    if (typeof record.summary === "string") chars += weightedCharCount(record.summary);
+  } else {
+    const c = walkContentStats(record.content ?? record, seen, 0);
+    chars += c.chars;
+    toolBlocks += c.toolBlocks;
+  }
+
+  if (chars === 0 && builtinEstimate === 0) return 0;
+  const conservative =
+    Math.ceil(chars / CONSERVATIVE_CHARS_PER_TOKEN) +
+    CONSERVATIVE_MESSAGE_OVERHEAD_TOKENS +
+    toolBlocks * CONSERVATIVE_TOOL_OVERHEAD_TOKENS;
+  return Math.max(builtinEstimate, conservative);
+}
+
+/**
+ * Conservative character/structure token estimate for an outbound provider
+ * request payload (`before_provider_request`).
+ */
+export function estimateConservativePayloadTokens(payload: unknown): number {
+  if (typeof payload !== "object" || payload === null) return 0;
+  if (Array.isArray(payload)) {
+    let sum = 0;
+    for (const item of payload) sum += estimateConservativeMessageTokens(item);
+    return sum;
+  }
+  const record = payload as Record<string, unknown>;
+  let tokens = 0;
+  let structured = false;
+
+  const sys = record.systemPrompt ?? record.systemInstruction ?? record.system;
+  if (sys !== undefined) {
+    structured = true;
+    const stats = walkContentStats(sys, new Set<object>(), 0);
+    if (stats.chars > 0) {
+      tokens += Math.ceil(stats.chars / CONSERVATIVE_CHARS_PER_TOKEN) + CONSERVATIVE_MESSAGE_OVERHEAD_TOKENS;
+    }
+  }
+
+  const msgs = Array.isArray(record.messages)
+    ? record.messages
+    : Array.isArray(record.contents)
+      ? record.contents
+      : undefined;
+  if (msgs !== undefined) {
+    structured = true;
+    for (const msg of msgs) tokens += estimateConservativeMessageTokens(msg);
+  }
+
+  if (Array.isArray(record.tools) && record.tools.length > 0) {
+    structured = true;
+    const toolChars = safeJsonChars(record.tools);
+    if (toolChars > 0) {
+      tokens +=
+        Math.ceil(toolChars / CONSERVATIVE_CHARS_PER_TOKEN) +
+        record.tools.length * CONSERVATIVE_TOOL_OVERHEAD_TOKENS;
+    }
+  }
+
+  if (structured) return tokens;
+
+  const fallback = walkContentStats(record, new Set<object>(), 0);
+  if (fallback.chars === 0) return 0;
+  return (
+    Math.ceil(fallback.chars / CONSERVATIVE_CHARS_PER_TOKEN) +
+    CONSERVATIVE_MESSAGE_OVERHEAD_TOKENS +
+    fallback.toolBlocks * CONSERVATIVE_TOOL_OVERHEAD_TOKENS
+  );
+}
+
+/**
+ * Conservative branch-level context estimate respecting projections,
+ * compactions, and context edits.
+ */
+export function estimateConservativeBranchTokens(
+  branchEntries: readonly SessionEntry[],
+  systemPrompt?: string,
+): number {
+  const projection = buildSessionProjection([...branchEntries]);
+  const counted = dropFailedAssistantTurns(projection.messages);
+  let hasSystem = false;
+  let tokens = 0;
+  for (const message of counted) {
+    if ((message as { role?: string }).role === "system") hasSystem = true;
+    tokens += estimateConservativeMessageTokens(message);
+  }
+  if (!hasSystem && typeof systemPrompt === "string" && systemPrompt.length > 0) {
+    tokens +=
+      Math.ceil(weightedCharCount(systemPrompt) / CONSERVATIVE_CHARS_PER_TOKEN) +
+      CONSERVATIVE_MESSAGE_OVERHEAD_TOKENS;
+  }
+  return tokens;
+}
