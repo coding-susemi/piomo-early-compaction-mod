@@ -464,6 +464,61 @@ describe("output cap", () => {
 });
 
 describe("skip and failure paths", () => {
+  for (const [kind, stopReason] of [
+    ["rewrite-first", "length"],
+    ["notes", "stop"],
+  ] as const) {
+    test(`${kind} retries truncation once without reusing the cut output`, async () => {
+      let attempts = 0;
+      const { ctx, calls } = makeContext({
+        summarizer: makeModel({
+          provider: "opencode-go",
+          id: "deepseek-v4.1-flash",
+          contextWindow: 1_000_000,
+          maxTokens: 32_768,
+        }),
+        settings: { model: "opencode-go/deepseek-v4.1-flash", reserveTokens: 16_384 },
+        sessionId: "same-session",
+        complete: async () =>
+          ++attempts === 1
+            ? assistant("CUT_OUTPUT_MUST_NOT_BE_USED", {
+                stopReason,
+                outputTokens: stopReason === "length" ? 100 : 13_107,
+              })
+            : assistant(kind === "notes" ? NOTES_OUTPUT : "<summary>Complete rewrite.</summary>"),
+      });
+      const prepared = source({ tokensBefore: 418_000 });
+      const largeSpan: PreparedSource["spanMessages"] = [
+        ...prepared.spanMessages,
+        { ...assistant("Build log repeated line\n".repeat(50_000)), timestamp: 3 },
+      ];
+      const result = await generateCompaction({
+        ctx,
+        kind,
+        source: {
+          ...prepared,
+          spanMessages: largeSpan,
+          previousSummary: kind === "notes" ? prepared.previousSummary : undefined,
+        },
+        jobId: "job-truncation-recovery",
+        manifest: true,
+      });
+      expect(result.status).toBe("ok");
+      if (result.status !== "ok") return;
+      expect(result.result.summary).not.toContain("CUT_OUTPUT_MUST_NOT_BE_USED");
+      expect(result.result.summary).toContain(kind === "notes" ? NOTES_OUTPUT : "Complete rewrite.");
+      expect(result.result.summary).toContain(MANIFEST_HEADING);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.context.messages).toEqual(calls[0]!.context.messages);
+      expect(calls[1]!.context.systemPrompt).toContain("9830 tokens");
+      expect(calls[1]!.options).toMatchObject({
+        maxTokens: 13_107,
+        sessionId: "same-session",
+        signal: calls[0]!.options.signal,
+      });
+    });
+  }
+
   test("model-unresolved makes no model call", async () => {
     const { ctx, calls } = makeContext({
       settings: { model: "unknown/model", reserveTokens: 10_000 },
@@ -524,9 +579,9 @@ describe("skip and failure paths", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("an output at 98% of its cap is rejected as truncated", async () => {
+  test("a retry at 98% of its cap is rejected with no result and no third call", async () => {
     // reserveTokens 1,000 -> notes cap 800; 98% is exactly 784 tokens.
-    const { ctx } = makeContext({
+    const { ctx, calls } = makeContext({
       settings: { reserveTokens: 1_000 },
       complete: async () => assistant(NOTES_OUTPUT, { outputTokens: 784 }),
     });
@@ -538,6 +593,24 @@ describe("skip and failure paths", () => {
     });
     expect(outcome).toEqual({ status: "failed", reason: "truncated" });
     expect("result" in outcome).toBe(false);
+    expect(calls).toHaveLength(2);
+  });
+
+  test("concise notes fallback does not retry a failed completion again", async () => {
+    const { ctx, calls } = makeContext({
+      settings: { reserveTokens: 1_000 },
+      complete: async () => assistant("cut", { stopReason: "length" }),
+    });
+    const outcome = await generateCompaction({
+      ctx,
+      kind: "notes",
+      concise: true,
+      source: source(),
+      jobId: "job-notes-fallback",
+    });
+    expect(outcome).toEqual({ status: "failed", reason: "truncated" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.context.systemPrompt).toContain("600 tokens");
   });
 
   test("aborting the caller signal mid-call returns aborted with no result", async () => {

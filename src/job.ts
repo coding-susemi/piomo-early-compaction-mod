@@ -246,6 +246,7 @@ interface JobRecord {
   fingerprint: string;
   branchTailId: string;
   controller: AbortController;
+  concise?: boolean;
   result?: CompactionResult<EarlyCompactionDetails>;
 }
 
@@ -1027,6 +1028,7 @@ export class JobController {
         ...(manifestEnabled && this.#config.manifestMaxChars !== undefined
           ? { manifestMaxChars: this.#config.manifestMaxChars }
           : {}),
+        ...(job.concise ? { concise: true } : {}),
         signal: job.controller.signal,
       });
     } catch {
@@ -1160,6 +1162,7 @@ export class JobController {
       fingerprint: failed.fingerprint,
       branchTailId: failed.branchTailId,
       controller: new AbortController(),
+      concise: true,
     };
     this.#job = job;
     this.#startTimes.push(this.#now());

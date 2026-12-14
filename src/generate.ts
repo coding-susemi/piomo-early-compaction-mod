@@ -228,6 +228,8 @@ export interface GenerateInput {
   notesBlocks?: number;
   /** Inherited task intent; defaults to the branch derivation. */
   inheritedTaskIntent?: string;
+  /** The job already attempted a rewrite; make its notes fallback concise immediately. */
+  concise?: boolean;
   /** Caller abort signal (job cancellation). */
   signal?: AbortSignal;
   /** Injectable clock for deterministic headers. */
@@ -376,6 +378,18 @@ function promptFor(
   });
 }
 
+function concisePrompt(prompt: BuiltPrompt, maxTokens: number): BuiltPrompt {
+  const target = Math.max(1, Math.floor(0.75 * maxTokens));
+  return {
+    ...prompt,
+    system: `${prompt.system}
+
+Use at most ${target} tokens for the complete response, including all required sections and closing tags.
+Keep verbatim user requests, constraints, and identifiers intact. Save space by removing repetition
+and compressing descriptive commentary, not by dropping required information. Finish every section.`,
+  };
+}
+
 /**
  * The conversation is native text (the builtin serializes it first) and the
  * instruction is a second text block of the same user message, so the prompt
@@ -420,8 +434,9 @@ function responseOutputTokens(response: AssistantMessage, text: string): number 
 }
 
 /**
- * Generate one compaction result. This function performs exactly one model
- * call (or none when it skips/fails before the call); it never retries.
+ * Generate one compaction result. First rewrites and ordinary notes can make
+ * one concise retry within the same deadline. Update rewrites leave their
+ * notes fallback to the job controller.
  */
 export async function generateCompaction(
   input: GenerateInput,
@@ -512,9 +527,10 @@ export async function generateCompaction(
   if (!(contextWindow > 0)) {
     return { status: "skipped", reason: "source-too-large" };
   }
-  const inputTokens = textTokens(conversation);
-  const promptTokens = textTokens(prompt.system) + textTokens(prompt.user);
-  if (inputTokens + promptTokens + maxTokens > SOURCE_FIT_RATIO * contextWindow) {
+  const availableSystemTokens =
+    SOURCE_FIT_RATIO * contextWindow - textTokens(conversation) - textTokens(prompt.user) - maxTokens;
+  const initialPrompt = input.concise ? concisePrompt(prompt, maxTokens) : prompt;
+  if (textTokens(initialPrompt.system) > availableSystemTokens) {
     return { status: "skipped", reason: "source-too-large" };
   }
 
@@ -530,7 +546,7 @@ export async function generateCompaction(
   if (input.signal?.aborted) return { status: "aborted" };
   if (!auth.ok) return { status: "failed", reason: "auth" };
 
-  // ---- one bounded model call -------------------------------------------
+  // ---- model calls under a shared deadline ------------------------------
   const controller = new AbortController();
   const callerSignal = input.signal;
   const forwardAbort = () => controller.abort(callerSignal?.reason);
@@ -548,16 +564,50 @@ export async function generateCompaction(
   timerWithUnref.unref?.();
 
   let response: AssistantMessage;
+  let rawText: string;
   try {
     const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-    response = await ctx.modelRegistry.complete(requestModel, requestContext(prompt, conversation), {
+    const options: GenerateCompleteOptions = {
       ...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
       ...(auth.headers !== undefined ? { headers: auth.headers } : {}),
       ...(auth.extraBody !== undefined ? { extraBody: auth.extraBody } : {}),
       ...session,
       maxTokens,
       signal: controller.signal,
-    });
+    };
+    let attemptPrompt = initialPrompt;
+    for (;;) {
+      if (controller.signal.aborted) return { status: "aborted" };
+      response = await ctx.modelRegistry.complete(
+        requestModel,
+        requestContext(attemptPrompt, conversation),
+        options,
+      );
+      if (controller.signal.aborted || response.stopReason === "aborted") {
+        return { status: "aborted" };
+      }
+      if (response.stopReason === "error") {
+        return { status: "failed", reason: classifyProviderError(response.errorMessage) };
+      }
+
+      rawText = responseText(response);
+      const truncated =
+        response.stopReason === "length" ||
+        (rawText !== "" && responseOutputTokens(response, rawText) >= TRUNCATION_RATIO * maxTokens);
+      if (!truncated) break;
+
+      if (
+        input.concise ||
+        attemptPrompt !== initialPrompt ||
+        (kind !== "notes" && kind !== "rewrite-first")
+      ) {
+        return { status: "failed", reason: "truncated" };
+      }
+      attemptPrompt = concisePrompt(prompt, maxTokens);
+      if (textTokens(attemptPrompt.system) > availableSystemTokens) {
+        return { status: "failed", reason: "truncated" };
+      }
+    }
   } catch (error) {
     return controller.signal.aborted
       ? { status: "aborted" }
@@ -570,21 +620,7 @@ export async function generateCompaction(
     callerSignal?.removeEventListener("abort", forwardAbort);
   }
 
-  if (controller.signal.aborted || response.stopReason === "aborted") {
-    return { status: "aborted" };
-  }
-  if (response.stopReason === "error") {
-    return { status: "failed", reason: classifyProviderError(response.errorMessage) };
-  }
-
-  if (response.stopReason === "length") return { status: "failed", reason: "truncated" };
-  const rawText = responseText(response);
   if (rawText === "") return { status: "failed", reason: "empty" };
-
-  const outputTokens = responseOutputTokens(response, rawText);
-  if (outputTokens >= TRUNCATION_RATIO * maxTokens) {
-    return { status: "failed", reason: "truncated" };
-  }
 
   // ---- result ------------------------------------------------------------
   const extracted = extractTaskIntent(rawText);

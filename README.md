@@ -89,6 +89,11 @@ node scripts/mod.mjs remove --agent-dir <absolute path> --purge-logs
 - `rewrite`: every summary is a full rewrite, the same representation stock
   uses.
 
+A first rewrite or ordinary notes append that hits the truncation guard retries
+once with a more concise prompt, provided that prompt still fits. It uses the
+same source, output cap, and deadline. A notes fallback after an update rewrite
+starts concise and does not retry again. No cut output is applied.
+
 The default was chosen from the replay and real-model evidence in
 `reports/default-decision.md`.
 

@@ -1011,6 +1011,8 @@ describe("job state machine", () => {
 
     expect(generatedKinds(h)).toEqual(["rewrite-consolidate", "notes"]);
     expect(h.generateCalls[1].source).toBe(h.generateCalls[0].source);
+    expect(h.generateCalls[0].concise).toBeUndefined();
+    expect(h.generateCalls[1].concise).toBe(true);
     expect(h.handle.getSession()?.phase).toBe("READY");
     expect(h.handle.getSession()?.consecutiveFailures).toBe(0);
     expect(h.metrics.find("job_start").map((entry) => entry.fields.kind)).toEqual([
