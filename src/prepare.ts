@@ -33,6 +33,7 @@ import {
   type Usage,
 } from "@earendil-works/pi-ai";
 import { computeEffectiveKeepRecentTokens } from "./policy";
+import { visibleCut, type UnsafeCut } from "./visible-cut";
 import {
   extractVerbatimManifest,
   isValidPlainManifest,
@@ -51,6 +52,7 @@ export interface PrepareSettings {
 }
 
 export interface PrepareSourceInput {
+  readonly onUnsafeCut?: (reason: UnsafeCut) => void;
   /** `ctx.sessionManager.getBranch()`. */
   branchEntries: readonly SessionEntry[];
   /** The session model's context window. */
@@ -194,6 +196,15 @@ function isSpanMessageEntry(entry: SessionEntry): entry is SessionMessageEntry {
   return entry.type === "message" && entry.message.role !== "system";
 }
 
+/** Never shift an already generated summary's boundary. Its source is sealed. */
+export function validateWarmCut(branch: readonly SessionEntry[], id: string): UnsafeCut | undefined {
+  const entries = buildAnalysisEntries(buildSessionProjection([...branch]));
+  const start = entries.findIndex(entry => entry.id === id);
+  const visible = visibleCut(entries, start);
+  if (typeof visible !== "number") return visible;
+  return visible === start ? undefined : "missing-visible-message";
+}
+
 // Public findCutPoint does not account for the original user message that
 // senpi pins across compactions. Charge it once, without splitting a newer
 // turn solely to make room for it (findCutPointWithPinnedBrief).
@@ -242,13 +253,20 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
 
   const projection = buildSessionProjection([...branchEntries]);
   const analysisEntries = buildAnalysisEntries(projection);
-  if (analysisEntries.length === 0) return null;
+  if (analysisEntries.length === 0) {
+    if (branchEntries.length) input.onUnsafeCut?.("missing-visible-message");
+    return null;
+  }
 
   const cut = cutWithBrief(analysisEntries, projection, keepRecentEff);
-  const firstKeptEntry = analysisEntries[cut.firstKeptEntryIndex];
-  if (!firstKeptEntry) return null;
+  const first = visibleCut(analysisEntries, cut.firstKeptEntryIndex);
+  if (typeof first !== "number") {
+    input.onUnsafeCut?.(first);
+    return null;
+  }
+  const firstKeptEntry = analysisEntries[first];
 
-  const spanEntries = analysisEntries.slice(0, cut.firstKeptEntryIndex);
+  const spanEntries = analysisEntries.slice(0, first);
   const spanEntryMessages = spanEntries.filter(isSpanMessageEntry);
   const spanMessages = spanEntryMessages.map((entry) => entry.message);
   if (spanMessages.length === 0) return null;
@@ -297,8 +315,7 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
     lastSpanEntryId: spanEntryMessages[spanEntryMessages.length - 1].id,
     // The public helper checks turn start after walking back over metadata.
     // The projected cut uses the first visible message after that gap.
-    isSplitTurn: cut.isSplitTurn && analysisEntries.slice(cut.firstKeptEntryIndex)
-      .find(isSpanMessageEntry)?.message.role === "assistant",
+    isSplitTurn: cut.isSplitTurn && isSpanMessageEntry(firstKeptEntry) && firstKeptEntry.message.role === "assistant",
     keepRecentEff,
   };
 }

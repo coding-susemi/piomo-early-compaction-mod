@@ -75,6 +75,8 @@ export const APPLY_ROUTES = ["cold", "boundary", "threshold"] as const;
 export const APPLY_SITES = ["agent_settled", "timer", "input"] as const;
 export const APPLY_RESULTS = ["ok", "stale", "rejected"] as const;
 export const DISCARD_REASONS = [
+  "missing-visible-message",
+  "split-tool-pair",
   "builtin-compact",
   "session-before-compact",
   "session-tree",

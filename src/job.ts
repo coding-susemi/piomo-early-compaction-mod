@@ -68,6 +68,7 @@ import {
   estimateConservativeMessageTokens,
   estimateConservativePayloadTokens,
   prepareSource,
+  validateWarmCut,
   type PrepareSourceInput,
   type PreparedSource,
 } from "./prepare";
@@ -222,6 +223,7 @@ export interface JobSnapshot {
 }
 
 export interface JobControllerOptions {
+  readonly busy?: () => boolean;
   gate: GateResult;
   config: JobConfig;
   metrics: JobMetricsWriter | null;
@@ -433,6 +435,7 @@ function discardToJobEndReason(
 }
 
 export class JobController {
+  readonly #busy: () => boolean;
   readonly #gate: GateResult;
   readonly #active: boolean;
   readonly #config: JobConfig;
@@ -496,6 +499,7 @@ export class JobController {
   #rewriteHoldoffTokens: number | null = null;
 
   constructor(options: JobControllerOptions) {
+    this.#busy = options.busy ?? (() => false);
     this.#gate = options.gate;
     this.#active = options.gate.state === "active";
     this.#config = options.config;
@@ -941,6 +945,7 @@ export class JobController {
     const settings = ctx.getCompactionSettings();
     const thresholdRatio = computeEffectiveThreshold(usage.window, this.#lastYieldValue);
     const source = this.#prepare({
+      onUnsafeCut: reason => this.#emit("discard", { jobId: "prepare", reason }),
       branchEntries: branch,
       contextWindow: usage.window,
       thresholdRatio,
@@ -1059,6 +1064,10 @@ export class JobController {
       const mutation = this.#mutationReason(job, branch);
       if (mutation !== undefined) {
         this.#discard(mutation);
+        return;
+      }
+      if (outcome.result.firstKeptEntryId !== job.anchor.firstKeptEntryId) {
+        this.#discard("stale");
         return;
       }
       job.result = outcome.result;
@@ -1344,7 +1353,7 @@ export class JobController {
       }
       // The decision above checked these; re-check at the apply boundary so a
       // prompt or run that started in between never lands under a summary.
-      if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+      if (this.#busy() || !ctx.isIdle() || ctx.hasPendingMessages()) return;
     } catch {
       this.#recordInternalError("apply-precondition");
       return;
@@ -1460,7 +1469,7 @@ export class JobController {
     if (cutIndex < 0) return "stale";
     const current = fingerprint(job.source.previousSummary, entries.slice(0, cutIndex));
     if (current !== job.fingerprint) return "fingerprint-mismatch";
-    return undefined;
+    return validateWarmCut(entries, job.anchor.firstKeptEntryId);
   }
 
   #discard(reason: DiscardReason, options: { accountFailure?: boolean } = {}): void {

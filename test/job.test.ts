@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@code-yeongyu/senpi";
 import { GOAL_CACHE_WARMUP_ENTRY_TYPE, type CacheRequestLike } from "../src/cache-state";
 import {
@@ -196,6 +199,7 @@ const MODEL = {
 };
 
 class FakeContext {
+  sessionFile?: string;
   usage: { tokens: number | null; contextWindow: number } = {
     tokens: 50_000,
     contextWindow: 100_000,
@@ -226,6 +230,7 @@ class FakeContext {
       return this.readBranch?.() ?? this.branch;
     },
     getSessionId: () => "session-1",
+    getSessionFile: () => this.sessionFile,
   };
   branchError = false;
   readBranch?: () => Promise<SessionEntry[]>;
@@ -501,6 +506,7 @@ function makeConfig(
 // ---------------------------------------------------------------------------
 
 interface HarnessOptions {
+  rotationRoot?: string;
   gate?: GateResult;
   activation?: ActivateResult;
   install?: InstallOverrideResult;
@@ -541,12 +547,17 @@ async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
   let nowMs = BASE_NOW;
   const now = () => nowMs;
   const config = options.config ?? makeConfig("notes", options.policy ?? {});
-  const generate = options.generate ?? (async () => okOutcome());
+  const generate = options.generate ?? (async ({ source }: GenerateInput) => {
+    const outcome = okOutcome();
+    if (outcome.status !== "ok") throw new Error("expected successful fixture");
+    return { ...outcome, result: { ...outcome.result, firstKeptEntryId: source.firstKeptEntryId } };
+  });
   const prepare = options.prepare ?? (() => preparedSource());
   const install = options.install ?? { state: "installed" as const };
   const activation = options.activation ?? { state: "active" as const };
 
   const handle = createEarlyCompactionExtension(pi as unknown as ExtensionAPI, {
+    rotationRoot: options.rotationRoot,
     installOverride: () => {
       lifecycle.push("install");
       return install;
@@ -820,6 +831,71 @@ describe("async session branches", () => {
 });
 
 describe("load and session wiring", () => {
+  test("t8s warns once at 20 MiB and marks pending at 25 MiB without rotating during a turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pressure-"));
+    const h = await makeHarness({ rotationRoot: root });
+    try {
+      const levels: string[] = [];
+      for (const level of ["PRESSURE_WARN", "ROTATION_PENDING"]) h.pi.events.on(level, () => levels.push(level));
+      h.ctx.usage.tokens = 1;
+      h.ctx.sessionFile = join(root, "t8s.jsonl");
+      const MiB = 1024 * 1024;
+      let written = 0;
+      for (const size of [20 * MiB - 1, 20 * MiB, 25 * MiB - 1, 25 * MiB]) {
+        const delta = size - written;
+        appendFileSync(h.ctx.sessionFile, delta === 1 ? "\n" : `"${"x".repeat(delta - 2)}"`);
+        written = size;
+        await h.pi.emit("turn_end", {}, h.ctx);
+        expect(levels).toEqual(size < 20 * MiB ? [] : size < 25 * MiB
+          ? ["PRESSURE_WARN"] : ["PRESSURE_WARN", "ROTATION_PENDING"]);
+      }
+      expect(readdirSync(root)).toEqual(["t8s.jsonl"]);
+    } finally {
+      h.handle.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("t8s publishes one immutable handoff only after children, tools and compaction settle", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rotation-"));
+    const h = await makeHarness({ rotationRoot: root });
+    try {
+      h.ctx.usage.tokens = 1;
+      h.ctx.sessionFile = join(root, "t8s.jsonl");
+      const transcript = "{}\n".repeat(10_000);
+      writeFileSync(h.ctx.sessionFile, transcript);
+      const dir = join(root, "state", "rotation-handoff");
+      const file = join(dir, "session-1.json");
+      const children = (activeCount: number) =>
+        h.pi.events.emit("wake_source_state", { kind: "children", source: "senpi-task", activeCount });
+      await h.pi.emit("turn_end", {}, h.ctx);
+      expect(existsSync(file)).toBe(false);
+      children(1);
+      await settle(h);
+      expect(existsSync(file)).toBe(false);
+      children(0);
+      await h.pi.emit("tool_execution_start", { toolCallId: "busy" }, h.ctx);
+      await settle(h);
+      expect(existsSync(file)).toBe(false);
+      await h.pi.emit("tool_execution_end", { toolCallId: "busy" }, h.ctx);
+      h.ctx.compacting = true;
+      await settle(h);
+      expect(existsSync(file)).toBe(false);
+      h.ctx.compacting = false;
+      await settle(h);
+      h.advance(100);
+      await settle(h);
+      expect(readdirSync(dir)).toEqual(["session-1.json"]);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        v: 1, sessionId: "session-1", generation: 1, bytes: 30_000,
+        lines: 10_000, children: 0, atMs: BASE_NOW, reason: "lines",
+      });
+      expect(readFileSync(h.ctx.sessionFile, "utf8")).toBe(transcript);
+    } finally {
+      h.handle.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   test("installOverride runs before handlers; an active session opens the surface, metrics, timer and activity", async () => {
     const h = await makeHarness();
 
@@ -1448,6 +1524,36 @@ describe("discard paths", () => {
     await settle(h);
     expect(h.ctx.applyCalls).toHaveLength(0);
     expect(lastDiscard(h)?.reason).toBe("context-edit");
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+  });
+
+  test("a READY anchor replaced with a checkpoint cannot commit even with the same ID", async () => {
+    const h = await makeHarness();
+    h.cache.stateValue = "cold";
+    await startReady(h);
+    h.ctx.branch[2] = { type: "custom", customType: "compaction.agent-checkpoint",
+      id: "u2", parentId: "a1", timestamp: TIMESTAMP };
+    await settle(h);
+    expect(h.ctx.applyCalls).toHaveLength(0);
+    expect(lastDiscard(h)?.reason).toBe("missing-visible-message");
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+    expect(await h.pi.emit("session_before_compact", {}, h.ctx)).toBeUndefined();
+  });
+
+  test("a result appended across a READY cut discards the warm summary", async () => {
+    const h = await makeHarness();
+    h.cache.stateValue = "cold";
+    const call = h.ctx.branch[1];
+    if (call.type !== "message" || call.message.role !== "assistant") throw new Error("expected assistant");
+    call.message.content.push({ type: "toolCall", name: "read", arguments: {}, id: "late" });
+    await startReady(h);
+    h.ctx.branch.push({
+      type: "message", id: "late-result", parentId: "a2", timestamp: TIMESTAMP,
+      message: { role: "toolResult", toolCallId: "late", toolName: "read", content: [], isError: false, timestamp: 0 },
+    });
+    await settle(h);
+    expect(h.ctx.applyCalls).toHaveLength(0);
+    expect(lastDiscard(h)?.reason).toBe("split-tool-pair");
     expect(h.handle.getSession()?.phase).toBe("EMPTY");
   });
 

@@ -22,6 +22,7 @@ import type {
 import { Type } from "@earendil-works/pi-ai";
 import { CACHE_WARM_PING_EVENT, createCacheStateTracker } from "./cache-state";
 import { createRealSessionGate, type GateResult } from "./gate";
+import { createRotation } from "./rotation";
 import {
   JobController,
   type JobCache,
@@ -68,6 +69,7 @@ export interface ExtensionConfig {
 
 /** Test seams; production uses every default. */
 export interface EarlyCompactionOptions {
+  rotationRoot?: string;
   installOverride?: () => InstallOverrideResult;
   gate?: (ctx: JobContext, config: ExtensionConfig) => GateResult;
   activateOverride?: (sessionManager: SessionManager, ctx: JobContext) => ActivateResult;
@@ -217,6 +219,7 @@ export function createEarlyCompactionExtension(
     (install.state === "skipped" && install.reason === "already-wrapped");
 
   const now = options.now ?? Date.now;
+  const rotation = createRotation(pi, now, options.rotationRoot);
   let current: CurrentSession | undefined;
 
   const jobContext = (ctx: ExtensionContext): JobContext => ctx;
@@ -360,6 +363,7 @@ export function createEarlyCompactionExtension(
       );
 
       controller = new JobController({
+        busy: rotation.busy,
         gate: effectiveGate,
         config: {
           mode: config.mode,
@@ -418,10 +422,15 @@ export function createEarlyCompactionExtension(
   // -------------------------------------------------------------------------
 
   pi.on("session_start", (_event, ctx) => {
+    if (current) rotation.reset();
     createSession(ctx);
   });
 
+  pi.on("tool_execution_start", event => { rotation.tools.add(event.toolCallId); });
+  pi.on("tool_execution_end", event => { rotation.tools.delete(event.toolCallId); });
+
   pi.on("turn_end", (_event, ctx) => {
+    if (current && process.env.PIOMO_EARLY_COMPACTION !== "0") rotation.observe(ctx);
     current?.controller.turnEnd(jobContext(ctx));
   });
 
@@ -430,6 +439,7 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    if (current && process.env.PIOMO_EARLY_COMPACTION !== "0") rotation.observe(ctx, current.controller.snapshot().phase);
     current?.controller.agentSettled(jobContext(ctx));
   });
 
@@ -481,12 +491,16 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("session_shutdown", () => {
+    rotation.reset();
     disposeCurrent();
   });
 
   return {
     getSession: () => current?.controller.snapshot(),
-    dispose: () => disposeCurrent(),
+    dispose: () => {
+      rotation.unsubscribe();
+      disposeCurrent();
+    },
   };
 }
 

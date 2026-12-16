@@ -131,7 +131,7 @@ function messageIds(messages: readonly unknown[]): Array<string | undefined> {
   return messages.map((message) => getSessionContextEntryId(message));
 }
 
-function expectParity(branch: Branch, options: CaseOptions) {
+function expectParity(branch: Branch, options: CaseOptions, visibleBoundary?: SessionEntry) {
   const contextWindow = options.contextWindow ?? 200_000;
   const thresholdRatio = options.thresholdRatio ?? 0.7;
   const keepRecentEff = computeEffectiveKeepRecentTokens(
@@ -163,7 +163,7 @@ function expectParity(branch: Branch, options: CaseOptions) {
   const ids = messageIds(referenceMessages);
 
   expect(ours.keepRecentEff).toBe(keepRecentEff);
-  expect(ours.firstKeptEntryId).toBe(theirs.firstKeptEntryId);
+  expect(ours.firstKeptEntryId).toBe(visibleBoundary?.id ?? theirs.firstKeptEntryId);
   expect(ours.previousSummary).toBe(theirs.previousSummary);
   expect(ours.isSplitTurn).toBe(theirs.isSplitTurn);
   expect(ours.spanMessages as unknown[]).toEqual(referenceMessages);
@@ -176,6 +176,28 @@ function expectParity(branch: Branch, options: CaseOptions) {
 }
 
 describe("prepareSource", () => {
+  test("checkpoint-only and orphaned tool suffixes return diagnostics instead of a warm cut", () => {
+    for (const problem of ["missing-visible-message", "split-tool-pair"] as const) {
+      const branch = new Branch();
+      branch.entries.push({ type: "custom", customType: "compaction.agent-checkpoint",
+        id: "checkpoint", parentId: null, timestamp: TIMESTAMP });
+      if (problem === "split-tool-pair") {
+        branch.user("history".repeat(1_000));
+        branch.assistantToolCall("old call", "split");
+        branch.user("retained".repeat(1_000));
+        branch.toolResult("result", "split");
+      }
+      const reasons: string[] = [];
+      const prepared = prepareSource({
+        branchEntries: branch.entries, contextWindow: 200_000, thresholdRatio: 0.7,
+        settings: { keepRecentTokens: 100, reserveTokens: 16_384 },
+        onUnsafeCut: reason => reasons.push(reason),
+      });
+      expect(prepared).toBeNull();
+      expect(reasons).toEqual([problem]);
+    }
+  });
+
   test("keeps a trailing tool result with the preceding tool call", () => {
     const branch = new Branch();
     branch.user("u".repeat(800));
@@ -242,26 +264,26 @@ describe("prepareSource", () => {
     expect(ours.isSplitTurn).toBe(false);
   });
 
-  test("skips context-excluded custom messages and keeps their identity as the cut", () => {
+  test("advances stock metadata cuts without changing the summarized message span", () => {
     const branch = new Branch();
     const first = branch.user("u".repeat(2_000));
     const omitted = branch.customMessage("fixture.omitted", "o".repeat(2_000));
     const reply = branch.assistant("a".repeat(2_000));
     const edit = branch.contextEdit(omitted.id, null);
-    branch.user("u".repeat(2_000));
+    const visible = branch.user("u".repeat(2_000));
     branch.assistant("a".repeat(2_000));
     branch.user("u".repeat(2_000));
     branch.assistant("a".repeat(2_000));
 
-    const pinned = expectParity(branch, { keepRecentTokens: 5_200 });
-    expect(pinned.ours.firstKeptEntryId).toBe(edit.id);
+    const pinned = expectParity(branch, { keepRecentTokens: 5_200 }, visible);
+    expect(pinned.theirs.firstKeptEntryId).toBe(edit.id);
     expect(pinned.ids).toEqual([first.id, reply.id]);
 
     // A short brief still lands at the omitted message boundary.
     if (first.type !== "message" || first.message.role !== "user") throw new Error("expected user");
     first.message.content = "short";
-    const { ours, ids } = expectParity(branch, { keepRecentTokens: 5_200 });
-    expect(ours.firstKeptEntryId).toBe(omitted.id);
+    const { theirs, ids } = expectParity(branch, { keepRecentTokens: 5_200 }, reply);
+    expect(theirs.firstKeptEntryId).toBe(omitted.id);
     expect(ids).toEqual([first.id]);
   });
 

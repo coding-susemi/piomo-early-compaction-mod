@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const entryUrl = new URL(import.meta.resolve("@code-yeongyu/senpi"));
-const chunk = "./chunks/chunk-OHI4BNSU.js"; // Senpi 2026.12.11
+const chunk = "./chunks/chunk-B5WEUWZO.js"; // Senpi 2026.12.13
 if (!readFileSync(entryUrl, "utf8").includes(`from"${chunk}"`)) {
   throw new Error(`Installed Senpi does not import the expected compaction chunk: ${chunk}`);
 }

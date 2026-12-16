@@ -1,7 +1,7 @@
 /**
  * Verbatim port of the builtin compaction task-intent derivation.
  *
- * Source: Senpi 2026.12.11, dist/bundle/chunks/chunk-OHI4BNSU.js.
+ * Source: Senpi 2026.12.13, dist/bundle/chunks/chunk-B5WEUWZO.js.
  *
  * Logic is unchanged; only TypeScript types were added. The builtin reads the
  * derived intent back from compaction entries whose details schema is
@@ -9,7 +9,7 @@
  */
 
 export const TASK_INTENT_SOURCE_SHA256 =
-  "72a2020513f05fb21b95ce4fd9779808ec24590a5afdb8c5e6886fd706caaeab";
+  "c84dca8825b7a04cf04767aac638cfc165978dfa902e533b8602028f9d2c5f09";
 
 /** The result of splitting a summarizer response into intent and summary. */
 export interface ExtractedTaskIntent {
